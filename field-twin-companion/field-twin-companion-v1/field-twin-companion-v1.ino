@@ -2,13 +2,16 @@
 // Dashboard screen for Field Twin on the Waveshare ESP32-C6-LCD-1.47 (ST7789, 172 x 320, portrait).
 // It pairs with the Field Twin phone app over Bluetooth Low Energy as "FT Companion", shows the same view as the
 // floating map window (next turn, distance, route, your position), reads its own GPS so the phone can leave its GPS
-// off, and measures road roughness with an accelerometer. Everything is controlled from the phone; no buttons needed.
+// off, and measures road roughness with an accelerometer. A round GC9A01 screen can ride along as a gauge: heading up
+// compass, speed, a pointer to the next turn, and a road roughness arc. Everything is controlled from the phone.
 //
-// Add-on wiring (3.3 volt parts):
-//   Beitian BE-220 GPS (or any NMEA GPS): GPS TX to GPIO17, GPS RX to GPIO16, VCC to 3V3, GND to GND.
-//     The board finds the GPS speed by itself (9600, 38400 or 115200).
-//   LIS3DSH accelerometer board: SDA to GPIO2, SCL to GPIO3, VCC to 3V3, GND to GND, CS to 3V3, SDO to 3V3.
-//     An MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
+// Add-on wiring:
+//   GPS (any NMEA GPS): its two data wires go to GPIO16 and GPIO17 in either order, VCC to 5V, GND to GND.
+//     The board finds the GPS speed by itself (9600, 38400 or 115200) and swaps the two pins itself if they are crossed.
+//   LIS3DH accelerometer board (WCMCU-LIS3DH): SDA to GPIO2, SCL to GPIO3, VCC to 3V3, CS to 3V3, SDO to GND, GND to GND.
+//     A LIS3DSH or an MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
+//   Round GC9A01 screen: SDA to GPIO18, SCL to GPIO19, DC to GPIO20, CS to GPIO23, RST to GPIO1, VCC to 5V, GND to GND.
+//     The board copies its screen clock and data onto GPIO18 and GPIO19, so both screens share one SPI controller.
 
 #include <Arduino_GFX_Library.h>
 #include <TinyGPSPlus.h>
@@ -19,7 +22,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1"
+#define FTC_VERSION "v1.1"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -38,6 +41,16 @@
 #define MPU_ADDR 0x68
 #define LIS_ADDR_A 0x1D
 #define LIS_ADDR_B 0x1E
+#define LIS3DH_ADDR_A 0x18
+#define LIS3DH_ADDR_B 0x19
+
+// Round screen pins
+#define PIN_RND_MOSI 18
+#define PIN_RND_SCK 19
+#define PIN_RND_DC 20
+#define PIN_RND_CS 23
+#define PIN_RND_RST 1
+#define RW 240
 
 // Bluetooth names
 #define BLE_NAME "FT Companion"
@@ -62,7 +75,14 @@
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_LCD_DC, PIN_LCD_CS, PIN_LCD_SCK, PIN_LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, PIN_LCD_RST, 0, true, W, H, 34, 0, 34, 0);
-Arduino_Canvas *gfx = new Arduino_Canvas(W, H, panel);
+// Both canvases store one byte per pixel with a small color table, half the memory of full color, so the two screens
+// together use no more memory than the main screen alone did before and Bluetooth keeps its room.
+Arduino_Canvas_Indexed *gfx = new Arduino_Canvas_Indexed(W, H, panel);
+// The round screen gets its own chip select and data/command pins on the same SPI controller.
+Arduino_DataBus *rbus = new Arduino_ESP32SPI(PIN_RND_DC, PIN_RND_CS, PIN_RND_SCK, PIN_RND_MOSI, GFX_NOT_DEFINED);
+Arduino_GFX *rpanel = new Arduino_GC9A01(rbus, PIN_RND_RST, 0, true);
+Arduino_Canvas_Indexed *rnd = new Arduino_Canvas_Indexed(RW, RW, rpanel);
+bool roundOk = false;
 
 TinyGPSPlus gps;
 HardwareSerial GPSSerial(1);
@@ -104,7 +124,7 @@ double phoneLat = 0, phoneLon = 0;
 unsigned long phonePosAt = 0;
 
 bool imuOk = false;
-uint8_t imuKind = 0;  // 1 MPU6050, 2 LIS3DSH
+uint8_t imuKind = 0;  // 1 MPU6050, 2 LIS3DSH, 3 LIS3DH
 uint8_t imuAddr = 0;
 float accMean = 1.0f;
 double sqSum = 0;
@@ -366,11 +386,32 @@ static bool imuRead(float &ax, float &ay, float &az) {
     ax = x * k; ay = y * k; az = z * k;
     return true;
   }
+  if (imuKind == 3) {
+    // LIS3DH: the top bit of the register number asks for the six registers in a row
+    Wire.beginTransmission(imuAddr); Wire.write(0xA8);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(imuAddr, (uint8_t)6) != 6) return false;
+    int16_t x = Wire.read() | (Wire.read() << 8);
+    int16_t y = Wire.read() | (Wire.read() << 8);
+    int16_t z = Wire.read() | (Wire.read() << 8);
+    const float k = 0.002f;  // high resolution, plus or minus four g, two thousandths of a g per step
+    ax = (x >> 4) * k; ay = (y >> 4) * k; az = (z >> 4) * k;
+    return true;
+  }
   return false;
 }
 static void imuStart() {
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL, 400000);
   for (int i = 0; i < 60; i++) roughHist[i] = 0;
+  // LIS3DH answers 0x33 to its who am I register
+  const uint8_t lis3dh[2] = { LIS3DH_ADDR_A, LIS3DH_ADDR_B };
+  for (int i = 0; i < 2; i++) {
+    if (regRead(lis3dh[i], 0x0F) == 0x33) {
+      imuAddr = lis3dh[i];
+      // 400 samples a second on all three axes, readings locked together, plus or minus four g, high resolution
+      if (regWrite(imuAddr, 0x20, 0x77) && regWrite(imuAddr, 0x23, 0x98)) { imuKind = 3; imuOk = true; return; }
+    }
+  }
   // LIS3DSH answers 0x3F to its who am I register
   const uint8_t lis[2] = { LIS_ADDR_A, LIS_ADDR_B };
   for (int i = 0; i < 2; i++) {
@@ -420,13 +461,20 @@ static const uint32_t gpsBauds[3] = { 9600, 38400, 115200 };
 static int gpsBaudIdx = 0;
 static unsigned long gpsBaudAt = 0;
 static uint32_t gpsGoodAt = 0;
-// Tries each common GPS speed until whole NMEA sentences come through, then stays on it.
+static bool gpsSwapped = false;
+// Tries each common GPS speed until whole NMEA sentences come through, then stays on it. After a full round of speeds
+// with nothing, it swaps the two GPS pins, so the data wires work in either order.
 static void gpsTick() {
   while (GPSSerial.available()) gps.encode(GPSSerial.read());
   if (gps.passedChecksum() > gpsGoodAt) { gpsGoodAt = gps.passedChecksum(); gpsBaudAt = millis(); }
   if (millis() - gpsBaudAt > 3000) {
     gpsBaudIdx = (gpsBaudIdx + 1) % 3;
-    GPSSerial.updateBaudRate(gpsBauds[gpsBaudIdx]);
+    if (gpsBaudIdx == 0 && gpsGoodAt == 0) {
+      gpsSwapped = !gpsSwapped;
+      GPSSerial.end();
+      if (gpsSwapped) GPSSerial.begin(gpsBauds[0], SERIAL_8N1, PIN_GPS_TX, PIN_GPS_RX);
+      else GPSSerial.begin(gpsBauds[0], SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+    } else GPSSerial.updateBaudRate(gpsBauds[gpsBaudIdx]);
     gpsBaudAt = millis();
   }
   if (gps.location.isUpdated()) {
@@ -575,7 +623,7 @@ static void drawScreen() {
   gfx->print(usbLinked() ? "usb" : (bleLinked ? "linked" : "no phone"));
   gfx->setCursor(130, 278);
   gfx->setTextColor(imuOk ? C_INK : C_GREY);
-  gfx->print(imuOk ? (imuKind == 2 ? "lis3d" : "mpu") : "no imu");
+  gfx->print(imuOk ? (imuKind == 1 ? "mpu" : "lis3d") : "no imu");
 
   // roughness history bars, newest on the right
   int bx = 4, by = 314, bh = 24;
@@ -606,6 +654,97 @@ static void drawScreen() {
   gfx->flush();
 }
 
+
+// ---------- round screen ----------
+// Heading up gauge. The compass ring turns so the top is the way you are driving, the middle shows speed, a blue
+// pointer on the rim aims at the next turn, and the arc along the bottom shows how rough the road is right now.
+static float bearingTo(double aLat, double aLon, double bLat, double bLon) {
+  const double k = 0.017453292519943295;
+  double y = sin((bLon - aLon) * k) * cos(bLat * k);
+  double x = cos(aLat * k) * sin(bLat * k) - sin(aLat * k) * cos(bLat * k) * cos((bLon - aLon) * k);
+  float b = (float)(atan2(y, x) / k);
+  return b < 0 ? b + 360 : b;
+}
+
+static void rndCenterText(const char *t, int y, int size, uint16_t col) {
+  rnd->setTextSize(size); rnd->setTextColor(col);
+  int w = strlen(t) * 6 * size;
+  rnd->setCursor((RW - w) / 2, y); rnd->print(t);
+}
+
+static void drawRound() {
+  if (!roundOk) return;
+  const int c = RW / 2;
+  rnd->fillScreen(C_WHITE);
+  rnd->fillArc(c, c, 119, 113, 0, 360, C_BLUE);
+
+  // compass ring, turned so the way you are heading sits at the top
+  float head = myCourse;
+  for (int d = 0; d < 360; d += 15) {
+    float a = (d - head - 90) * 0.017453292519943295f;
+    int r0 = (d % 90 == 0) ? 98 : (d % 45 == 0 ? 102 : 106);
+    int x0 = c + (int)(cosf(a) * r0), y0 = c + (int)(sinf(a) * r0);
+    int x1 = c + (int)(cosf(a) * 111), y1 = c + (int)(sinf(a) * 111);
+    rnd->drawLine(x0, y0, x1, y1, d % 90 == 0 ? C_INK : C_GREY);
+  }
+  static const char *card[4] = { "N", "E", "S", "W" };
+  for (int i = 0; i < 4; i++) {
+    float a = (i * 90 - head - 90) * 0.017453292519943295f;
+    int x = c + (int)(cosf(a) * 86) - 5, y = c + (int)(sinf(a) * 86) - 7;
+    rnd->setTextSize(2); rnd->setTextColor(i == 0 ? C_RED : C_INK);
+    rnd->setCursor(x, y); rnd->print(card[i]);
+  }
+  // fixed mark at the top for straight ahead
+  rnd->fillTriangle(c, 14, c - 6, 4, c + 6, 4, C_INK);
+
+  // pointer to the next turn
+  char dist[24] = "";
+  if (routeActive && stepN && stepNext < stepN && hasPosition()) {
+    float b = bearingTo(posLat(), posLon(), steps[stepNext].lat, steps[stepNext].lon);
+    float a = (b - head - 90) * 0.017453292519943295f;
+    int tx = c + (int)(cosf(a) * 110), ty = c + (int)(sinf(a) * 110);
+    int lx = c + (int)(cosf(a + 0.13f) * 92), ly = c + (int)(sinf(a + 0.13f) * 92);
+    int mx = c + (int)(cosf(a - 0.13f) * 92), my = c + (int)(sinf(a - 0.13f) * 92);
+    rnd->fillTriangle(tx, ty, lx, ly, mx, my, C_BLUE);
+    rnd->drawTriangle(tx, ty, lx, ly, mx, my, C_INK);
+    float dn = (haveFix && distNext >= 0) ? distNext : phoneDistNext;
+    distText(dn, dist, sizeof(dist));
+  }
+
+  // speed in the middle
+  char sp[8];
+  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
+  else snprintf(sp, sizeof(sp), "--");
+  rndCenterText(sp, c - 30, 6, C_INK);
+  rndCenterText("mph", c + 22, 2, C_BLUE);
+  if (dist[0]) rndCenterText(dist, c - 52, 2, C_BLUE);
+  else if (!haveFix) rndCenterText(gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none", c - 48, 1, C_RED);
+
+  // road roughness arc along the bottom, filling left to right
+  rnd->fillArc(c, c, 78, 70, 35, 145, C_PALE);
+  float frac = constrain(roughNow / 200.0f, 0.0f, 1.0f);
+  uint16_t rc = roughNow < 60 ? C_GREEN : (roughNow < 140 ? C_ORANGE : C_RED);
+  if (frac > 0.01f) rnd->fillArc(c, c, 78, 70, 145 - frac * 110, 145, rc);
+
+  // link and sensor dots
+  rnd->fillCircle(c - 16, c + 52, 4, haveFix ? C_GREEN : C_RED);
+  rnd->fillCircle(c, c + 52, 4, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
+  rnd->fillCircle(c + 16, c + 52, 4, imuOk ? C_INK : C_GREY);
+
+  if (strobeUntil > millis()) {
+    static const uint16_t bands[6] = { 0xF800, 0xFD20, 0xFFE0, 0x07E0, 0x041F, 0xA81F };
+    int k = (millis() / 70) % 6;
+    for (int i = 0; i < 6; i++) rnd->fillArc(c, c, 119 - i * 3, 117 - i * 3, 0, 360, bands[(k + i) % 6]);
+  }
+  if (noticeUntil > millis()) {
+    rnd->fillRoundRect(30, c + 64, RW - 60, 22, 6, C_BLUE);
+    rnd->setTextSize(1); rnd->setTextColor(C_WHITE);
+    int w = strlen(notice) * 6; if (w > RW - 70) w = RW - 70;
+    rnd->setCursor((RW - w) / 2, c + 71); rnd->print(notice);
+  }
+  rnd->flush();
+}
+
 // ---------- main ----------
 void setup() {
   Serial.begin(115200);
@@ -616,11 +755,19 @@ void setup() {
   gfx->setTextSize(2); gfx->setTextColor(C_BLUE); gfx->setCursor(6, 140); gfx->print("FT Companion");
   gfx->setTextSize(1); gfx->setTextColor(C_GREY); gfx->setCursor(6, 164); gfx->print("firmware " FTC_VERSION);
   gfx->flush();
+  // Round screen: started after the main screen, it adds its own two pins to the same SPI controller.
+  roundOk = rnd->begin(40000000);
+  if (roundOk) {
+    rnd->fillScreen(C_WHITE);
+    rnd->fillArc(RW / 2, RW / 2, 119, 113, 0, 360, C_BLUE);
+    rndCenterText("FT Companion", RW / 2 - 8, 2, C_BLUE);
+    rnd->flush();
+  }
   cmdQueue = xQueueCreate(48, CMD_LEN);
   GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
   imuStart();
   bleStart();
-  Serial.printf("FT Companion %s ready, imu %s\n", FTC_VERSION, imuOk ? "found" : "missing");
+  Serial.printf("FT Companion %s ready, imu %s, round screen %s, free memory %u\n", FTC_VERSION, imuOk ? "found" : "missing", roundOk ? "on" : "off", (unsigned)ESP.getFreeHeap());
 }
 
 unsigned long lastDraw = 0;
@@ -630,6 +777,6 @@ void loop() {
   usbTick();
   gpsTick();
   imuTick();
-  if (millis() - lastDraw > (strobeUntil > millis() ? 60UL : 200UL)) { drawScreen(); lastDraw = millis(); }
+  if (millis() - lastDraw > (strobeUntil > millis() ? 60UL : 200UL)) { drawScreen(); drawRound(); lastDraw = millis(); }
   delay(1);
 }
