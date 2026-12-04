@@ -1,17 +1,19 @@
 // Field Twin Companion v1
-// Dashboard screen for Field Twin on the Waveshare ESP32-C6-LCD-1.47 (ST7789, 172 x 320, portrait).
-// It pairs with the Field Twin phone app over Bluetooth Low Energy as "FT Companion", shows the same view as the
-// floating map window (next turn, distance, route, your position), reads its own GPS so the phone can leave its GPS
-// off, and measures road roughness with an accelerometer. A round GC9A01 screen can ride along as a gauge: heading up
-// compass, speed, a pointer to the next turn, and a road roughness arc. Everything is controlled from the phone.
+// Dashboard for Field Twin on the Waveshare ESP32-C6-LCD-1.47 with a round GC9A01 screen (240 x 240) on top.
+// It pairs with the Field Twin phone app over Bluetooth Low Energy as "FT Companion". The round screen shows the
+// directions: distance to the next turn, the turn, a heading up map with the route, speed and miles to go. The board's
+// own small screen works as a signal light: it flashes a color, along with the board's RGB LED, when a new turn comes
+// up, when a notice arrives, on arrival, when off route, and for Field Chat. The board reads its own GPS so the phone can
+// leave its GPS off, and measures road roughness with an accelerometer. Everything is controlled from the phone.
 //
-// Add-on wiring:
-//   GPS (any NMEA GPS): its two data wires go to GPIO16 and GPIO17 in either order, VCC to 5V, GND to GND.
+// Wiring:
+//   Round GC9A01 screen soldered on the left header: RST to GPIO4, CS to GPIO3, DC to GPIO2, SDA to GPIO1,
+//     SCL to GPIO0, VCC to 3V3, GND to GND. The board copies its screen clock and data onto GPIO0 and GPIO1, so both
+//     screens share one SPI controller.
+//   GPS (any NMEA GPS): its two data wires go to RXD and TXD (GPIO17 and GPIO16) in either order, VCC to 5V, GND to GND.
 //     The board finds the GPS speed by itself (9600, 38400 or 115200) and swaps the two pins itself if they are crossed.
-//   LIS3DH accelerometer board (WCMCU-LIS3DH): SDA to GPIO2, SCL to GPIO3, VCC to 3V3, CS to 3V3, SDO to GND, GND to GND.
-//     A LIS3DSH or an MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
-//   Round GC9A01 screen: SDA to GPIO18, SCL to GPIO19, DC to GPIO20, CS to GPIO23, RST to GPIO1, VCC to 5V, GND to GND.
-//     The board copies its screen clock and data onto GPIO18 and GPIO19, so both screens share one SPI controller.
+//   LIS3DH accelerometer board (WCMCU-LIS3DH): SDA to GPIO18, SCL to GPIO19, VCC to 3V3, CS to 3V3, SDO to GND,
+//     GND to GND. A LIS3DSH or an MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
 
 #include <Arduino_GFX_Library.h>
 #include <TinyGPSPlus.h>
@@ -22,7 +24,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1.1"
+#define FTC_VERSION "v1.2"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -36,8 +38,9 @@
 #define PIN_GPS_RX 17
 #define PIN_GPS_TX 16
 #define GPS_BAUD 9600
-#define PIN_I2C_SDA 2
-#define PIN_I2C_SCL 3
+#define PIN_I2C_SDA 18
+#define PIN_I2C_SCL 19
+#define PIN_RGB 8
 #define MPU_ADDR 0x68
 #define LIS_ADDR_A 0x1D
 #define LIS_ADDR_B 0x1E
@@ -45,11 +48,11 @@
 #define LIS3DH_ADDR_B 0x19
 
 // Round screen pins
-#define PIN_RND_MOSI 18
-#define PIN_RND_SCK 19
-#define PIN_RND_DC 20
-#define PIN_RND_CS 23
-#define PIN_RND_RST 1
+#define PIN_RND_MOSI 1
+#define PIN_RND_SCK 0
+#define PIN_RND_DC 2
+#define PIN_RND_CS 3
+#define PIN_RND_RST 4
 #define RW 240
 
 // Bluetooth names
@@ -75,10 +78,9 @@
 
 Arduino_DataBus *bus = new Arduino_ESP32SPI(PIN_LCD_DC, PIN_LCD_CS, PIN_LCD_SCK, PIN_LCD_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *panel = new Arduino_ST7789(bus, PIN_LCD_RST, 0, true, W, H, 34, 0, 34, 0);
-// Both canvases store one byte per pixel with a small color table, half the memory of full color, so the two screens
-// together use no more memory than the main screen alone did before and Bluetooth keeps its room.
-Arduino_Canvas_Indexed *gfx = new Arduino_Canvas_Indexed(W, H, panel);
-// The round screen gets its own chip select and data/command pins on the same SPI controller.
+// The small screen is only a signal light now, so it gets no canvas; it is filled with one color at a time.
+// The round screen gets its own chip select and data/command pins on the same SPI controller. Its canvas stores one
+// byte per pixel with a small color table, half the memory of full color, so Bluetooth keeps its room.
 Arduino_DataBus *rbus = new Arduino_ESP32SPI(PIN_RND_DC, PIN_RND_CS, PIN_RND_SCK, PIN_RND_MOSI, GFX_NOT_DEFINED);
 Arduino_GFX *rpanel = new Arduino_GC9A01(rbus, PIN_RND_RST, 0, true);
 Arduino_Canvas_Indexed *rnd = new Arduino_Canvas_Indexed(RW, RW, rpanel);
@@ -174,10 +176,18 @@ static void distText(float m, char *out, size_t n) {
   else snprintf(out, n, "%d ft", (int)(roundf(m * 3.28084f / 50.0f) * 50));
 }
 
+// ---------- signal light ----------
+// The small screen and the RGB LED flash together. A flash is a color and a number of blinks.
+volatile uint16_t lightColor = 0;
+volatile unsigned long lightStart = 0;
+volatile int lightBlinks = 0;
+static void flashLight(uint16_t color, int blinks) { lightColor = color; lightBlinks = blinks; lightStart = millis(); }
+
 static void showNotice(const char *t, unsigned long ms) {
   strncpy(notice, t, sizeof(notice) - 1);
   notice[sizeof(notice) - 1] = 0;
   noticeUntil = millis() + ms;
+  flashLight(C_BLUE, 2);
 }
 
 static bool hasPosition() { return haveFix || (phonePosAt && millis() - phonePosAt < 30000); }
@@ -297,7 +307,7 @@ static void handleCommand(char *c) {
   }
   if (c[0] == 'L' && c[1] == '0') { lockerN = 0; return; }
   if (c[0] == 'L' && c[1] == '|' && lockerN < MAX_LOCKERS) { lockerLat[lockerN] = atof(c + 2); char *b = strchr(c + 2, '|'); if (b) { lockerLon[lockerN] = atof(b + 1); lockerN++; } return; }
-  if (c[0] == 'B' && c[1] == '|') { brightness = constrain(atoi(c + 2), 10, 255); analogWrite(PIN_LCD_BL, brightness); return; }
+  if (c[0] == 'B' && c[1] == '|') { brightness = constrain(atoi(c + 2), 10, 255); return; }
   if (c[0] == 'N' && c[1] == '|') { showNotice(c + 2, 5000); return; }
   if (c[0] == 'F') { strobeUntil = millis() + 1500; return; }
 }
@@ -345,10 +355,10 @@ static void followRoute() {
       snprintf(m, sizeof(m), "O|%.6f|%.6f", myLat, myLon);
       notify(chPos, m);
       lastOffSent = millis();
-      showNotice("off route, asking phone", 4000);
+      showNotice("off route, asking phone", 4000); flashLight(C_ORANGE, 4);
     }
     float toEnd = metersBetween(myLat, myLon, routeLat[routeN - 1], routeLon[routeN - 1]);
-    if (toEnd < 60 && !arrived) { arrived = true; notify(chPos, "A"); showNotice("you have arrived", 8000); }
+    if (toEnd < 60 && !arrived) { arrived = true; notify(chPos, "A"); showNotice("you have arrived", 8000); flashLight(C_GREEN, 4); }
   }
 }
 
@@ -495,169 +505,37 @@ static void gpsTick() {
 }
 
 // ---------- drawing ----------
-static int wrapText(const char *t, int x, int y, int maxW, int size, uint16_t color, int maxLines) {
-  gfx->setTextSize(size);
-  gfx->setTextColor(color);
-  int cw = 6 * size, lh = 8 * size + 3;
-  int perLine = maxW / cw;
+static void rndCenterText(const char *t, int y, int size, uint16_t col) {
+  rnd->setTextSize(size); rnd->setTextColor(col);
+  int w = strlen(t) * 6 * size;
+  rnd->setCursor((RW - w) / 2, y); rnd->print(t);
+}
+
+// Word wraps centered lines, each line with its own width so text stays inside the circle.
+static void rndWrapCentered(const char *t, int y, int size, uint16_t col, const int *widths, int maxLines) {
+  int lh = 8 * size + 2;
   char line[40];
-  int lines = 0;
   const char *p = t;
+  int lines = 0;
   while (*p && lines < maxLines) {
     while (*p == ' ') p++;
+    int perLine = widths[lines] / (6 * size);
     int len = strlen(p);
     int take = len <= perLine ? len : perLine;
-    if (len > perLine) { int cut = take; while (cut > 0 && p[cut] != ' ') cut--; if (cut > 0) take = cut; }
+    if (len > perLine) {
+      int cut = take; while (cut > 0 && p[cut] != ' ') cut--;
+      if (cut > 0) take = cut;
+      if (lines == maxLines - 1 && take > 2) { take = perLine - 2; }
+    }
     if (take > 39) take = 39;
     memcpy(line, p, take); line[take] = 0;
-    gfx->setCursor(x, y + lines * lh);
-    gfx->print(line);
+    if (lines == maxLines - 1 && (int)strlen(p) > take) { int l = strlen(line); if (l < 38) { line[l] = '.'; line[l + 1] = '.'; line[l + 2] = 0; } }
+    rndCenterText(line, y + lines * lh, size, col);
     p += take;
     lines++;
   }
-  return lines * lh;
 }
 
-// Draws the map north up around the position, scaled so the next turn fits on screen.
-static void drawMap(int top, int bottom) {
-  int mh = bottom - top;
-  gfx->fillRect(0, top, W, mh, C_WHITE);
-  double cLat, cLon;
-  if (hasPosition()) { cLat = posLat(); cLon = posLon(); }
-  else if (routeN) { cLat = routeLat[0]; cLon = routeLon[0]; }
-  else {
-    gfx->setTextSize(1); gfx->setTextColor(C_GREY);
-    gfx->setCursor(30, top + mh / 2 - 4); gfx->print("waiting for GPS");
-    return;
-  }
-  float radius = 400;
-  if (routeActive && stepN && stepNext < stepN) {
-    float d = metersBetween(cLat, cLon, steps[stepNext].lat, steps[stepNext].lon);
-    radius = constrain(d * 1.3f, 150.0f, 4000.0f);
-  }
-  float mPerPx = radius / (W / 2.0f - 6);
-  double kx = cos(cLat * 0.017453292519943295) * 111320.0;
-  int cx = W / 2, cy = top + mh / 2;
-  auto px = [&](double la, double lo, int &x, int &y) {
-    x = cx + (int)(((lo - cLon) * kx) / mPerPx);
-    y = cy - (int)(((la - cLat) * 110540.0) / mPerPx);
-  };
-  // streets first, so the route and markers sit on top
-  for (int w = 0; w < streetN; w++) {
-    int a = streetStart[w], b = (w + 1 < streetN) ? streetStart[w + 1] : streetPtN;
-    uint16_t col = streetMajor[w] ? C_GREY : C_LINE;
-    for (int i = a + 1; i < b; i++) {
-      int x0, y0, x1, y1;
-      px(streetLat[i - 1], streetLon[i - 1], x0, y0);
-      px(streetLat[i], streetLon[i], x1, y1);
-      if ((x0 < 0 && x1 < 0) || (x0 > W && x1 > W) || (y0 < top && y1 < top) || (y0 > bottom && y1 > bottom)) continue;
-      gfx->drawLine(x0, y0, x1, y1, col);
-      if (streetMajor[w]) { gfx->drawLine(x0 + 1, y0, x1 + 1, y1, col); gfx->drawLine(x0, y0 + 1, x1, y1 + 1, col); }
-    }
-  }
-  for (int i = 0; i < lockerN; i++) {
-    int x, y; px(lockerLat[i], lockerLon[i], x, y);
-    if (x > 2 && x < W - 2 && y > top + 2 && y < bottom - 2) gfx->fillRect(x - 2, y - 2, 5, 5, C_ORANGE);
-  }
-  for (int i = 1; i < routeN; i++) {
-    int x0, y0, x1, y1;
-    px(routeLat[i - 1], routeLon[i - 1], x0, y0);
-    px(routeLat[i], routeLon[i], x1, y1);
-    if ((x0 < -200 && x1 < -200) || (x0 > W + 200 && x1 > W + 200)) continue;
-    for (int o = -1; o <= 1; o++) { gfx->drawLine(x0 + o, y0, x1 + o, y1, C_BLUE); gfx->drawLine(x0, y0 + o, x1, y1 + o, C_BLUE); }
-  }
-  if (routeActive && stepN && stepNext < stepN) {
-    int x, y; px(steps[stepNext].lat, steps[stepNext].lon, x, y);
-    gfx->fillCircle(x, y, 5, C_WHITE); gfx->drawCircle(x, y, 5, C_INK);
-  }
-  if (routeN > 1) {
-    int x, y; px(routeLat[routeN - 1], routeLon[routeN - 1], x, y);
-    gfx->fillCircle(x, y, 6, C_GREEN); gfx->drawCircle(x, y, 6, C_INK);
-  }
-  if (hasPosition()) {
-    float a = myCourse * 0.017453292519943295f;
-    int x0 = cx + (int)(sinf(a) * 11), y0 = cy - (int)(cosf(a) * 11);
-    int x1 = cx + (int)(sinf(a + 2.5f) * 8), y1 = cy - (int)(cosf(a + 2.5f) * 8);
-    int x2 = cx + (int)(sinf(a - 2.5f) * 8), y2 = cy - (int)(cosf(a - 2.5f) * 8);
-    gfx->fillTriangle(x0, y0, x1, y1, x2, y2, C_INK);
-    gfx->drawTriangle(x0, y0, x1, y1, x2, y2, C_WHITE);
-  }
-  gfx->drawFastHLine(0, top, W, C_LINE);
-  gfx->drawFastHLine(0, bottom - 1, W, C_LINE);
-}
-
-static void drawScreen() {
-  gfx->fillScreen(C_WHITE);
-  char a[24], b[24];
-  int headBottom = 104;
-  // map first, then blank the bands above and below it so streets that run off the map never cover the text
-  drawMap(headBottom, 272);
-  gfx->fillRect(0, 0, W, headBottom, C_WHITE);
-  gfx->fillRect(0, 272, W, H - 272, C_WHITE);
-  gfx->drawFastHLine(0, headBottom, W, C_LINE);
-  if (routeActive || turnText[0]) {
-    const char *t = turnText;
-    if (haveFix && routeActive && stepN && stepNext < stepN) t = steps[stepNext].text;
-    float dn = (haveFix && distNext >= 0) ? distNext : phoneDistNext;
-    float dl = (haveFix && distLeft >= 0) ? distLeft : phoneDistLeft;
-    distText(dn, a, sizeof(a));
-    gfx->setTextSize(3); gfx->setTextColor(C_BLUE); gfx->setCursor(6, 6); gfx->print(a);
-    wrapText(t[0] ? t : "Getting a route", 6, 36, W - 10, 2, C_INK, 3);
-    distText(dl, b, sizeof(b));
-    gfx->setTextSize(1); gfx->setTextColor(C_GREY); gfx->setCursor(6, 94); gfx->print(b); if (dl >= 0) gfx->print(" to go");
-  } else {
-    gfx->setTextSize(2); gfx->setTextColor(C_INK); gfx->setCursor(6, 8); gfx->print("FIELD TWIN");
-    gfx->setTextColor(C_BLUE); gfx->setCursor(6, 30); gfx->print("COMPANION");
-    gfx->setTextSize(4); gfx->setTextColor(C_INK); gfx->setCursor(6, 58);
-    gfx->print((int)roundf(mySpeed * 2.23694f));
-    gfx->setTextSize(1); gfx->setTextColor(C_GREY); gfx->print(" mph");
-  }
-
-  // status strip
-  gfx->setTextSize(1);
-  gfx->setCursor(4, 278);
-  gfx->setTextColor(haveFix ? C_GREEN : C_RED);
-  if (haveFix) { gfx->print("GPS "); gfx->print(mySats); } else gfx->print(gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none");
-  gfx->setCursor(78, 278);
-  gfx->setTextColor(bleLinked || usbLinked() ? C_BLUE : C_GREY);
-  gfx->print(usbLinked() ? "usb" : (bleLinked ? "linked" : "no phone"));
-  gfx->setCursor(130, 278);
-  gfx->setTextColor(imuOk ? C_INK : C_GREY);
-  gfx->print(imuOk ? (imuKind == 1 ? "mpu" : "lis3d") : "no imu");
-
-  // roughness history bars, newest on the right
-  int bx = 4, by = 314, bh = 24;
-  for (int i = 0; i < 60; i++) {
-    float r = roughHist[(roughIdx + i) % 60];
-    int h = (int)constrain(r / 6.0f, 0.0f, (float)bh);
-    uint16_t col = r < 60 ? C_GREEN : (r < 140 ? C_ORANGE : C_RED);
-    if (h > 0) gfx->fillRect(bx + i * 2 + i / 2, by - h, 2, h, col);
-  }
-  gfx->drawFastHLine(4, by + 1, 164, C_LINE);
-
-  // Field Chat flash: a thick rainbow frame that cycles colors, the map stays visible in the middle
-  if (strobeUntil > millis()) {
-    static const uint16_t bands[6] = { 0xF800, 0xFD20, 0xFFE0, 0x07E0, 0x041F, 0xA81F };
-    int k = (millis() / 70) % 6;
-    for (int i = 0; i < 6; i++) {
-      uint16_t col = bands[(k + i) % 6];
-      int o = i * 2;
-      gfx->drawRect(o, o, W - o * 2, H - o * 2, col);
-      gfx->drawRect(o + 1, o + 1, W - o * 2 - 2, H - o * 2 - 2, col);
-    }
-  }
-  if (noticeUntil > millis()) {
-    gfx->fillRoundRect(6, 240, W - 12, 26, 6, C_BLUE);
-    gfx->setTextSize(1); gfx->setTextColor(C_WHITE);
-    gfx->setCursor(12, 249); gfx->print(notice);
-  }
-  gfx->flush();
-}
-
-
-// ---------- round screen ----------
-// Heading up gauge. The compass ring turns so the top is the way you are driving, the middle shows speed, a blue
-// pointer on the rim aims at the next turn, and the arc along the bottom shows how rough the road is right now.
 static float bearingTo(double aLat, double aLon, double bLat, double bLon) {
   const double k = 0.017453292519943295;
   double y = sin((bLon - aLon) * k) * cos(bLat * k);
@@ -666,103 +544,209 @@ static float bearingTo(double aLat, double aLon, double bLat, double bLon) {
   return b < 0 ? b + 360 : b;
 }
 
-static void rndCenterText(const char *t, int y, int size, uint16_t col) {
-  rnd->setTextSize(size); rnd->setTextColor(col);
-  int w = strlen(t) * 6 * size;
-  rnd->setCursor((RW - w) / 2, y); rnd->print(t);
+// Heading up map: the way you are driving points to the top of the screen, your arrow sits below the middle so more
+// road ahead shows, and the scale zooms so the next turn fits.
+static float mapHeading = 0;
+static void drawMapRound(int cx, int cy, float aheadPx) {
+  double cLat, cLon;
+  if (hasPosition()) { cLat = posLat(); cLon = posLon(); }
+  else if (routeN) { cLat = routeLat[0]; cLon = routeLon[0]; }
+  else { rndCenterText("waiting for GPS", cy - 4, 1, C_GREY); return; }
+  if (mySpeed > 1.5f) mapHeading = myCourse;
+  float radius = 400;
+  if (routeActive && stepN && stepNext < stepN) {
+    float d = metersBetween(cLat, cLon, steps[stepNext].lat, steps[stepNext].lon);
+    radius = constrain(d * 1.25f, 120.0f, 4000.0f);
+  }
+  float mPerPx = radius / aheadPx;
+  double kx = cos(cLat * 0.017453292519943295) * 111320.0;
+  float h = mapHeading * 0.017453292519943295f, ch = cosf(h), sh = sinf(h);
+  auto px = [&](double la, double lo, int &x, int &y) {
+    float e = (float)((lo - cLon) * kx), n = (float)((la - cLat) * 110540.0);
+    x = cx + (int)((e * ch - n * sh) / mPerPx);
+    y = cy - (int)((e * sh + n * ch) / mPerPx);
+  };
+  auto off = [&](int x0, int y0, int x1, int y1) {
+    return (x0 < 0 && x1 < 0) || (x0 > RW && x1 > RW) || (y0 < 0 && y1 < 0) || (y0 > RW && y1 > RW);
+  };
+  for (int w = 0; w < streetN; w++) {
+    int a = streetStart[w], b = (w + 1 < streetN) ? streetStart[w + 1] : streetPtN;
+    uint16_t col = streetMajor[w] ? C_GREY : C_LINE;
+    for (int i = a + 1; i < b; i++) {
+      int x0, y0, x1, y1;
+      px(streetLat[i - 1], streetLon[i - 1], x0, y0);
+      px(streetLat[i], streetLon[i], x1, y1);
+      if (off(x0, y0, x1, y1)) continue;
+      rnd->drawLine(x0, y0, x1, y1, col);
+      if (streetMajor[w]) { rnd->drawLine(x0 + 1, y0, x1 + 1, y1, col); rnd->drawLine(x0, y0 + 1, x1, y1 + 1, col); }
+    }
+  }
+  for (int i = 0; i < lockerN; i++) {
+    int x, y; px(lockerLat[i], lockerLon[i], x, y);
+    if (x > 2 && x < RW - 2 && y > 2 && y < RW - 2) rnd->fillRect(x - 2, y - 2, 5, 5, C_ORANGE);
+  }
+  for (int i = 1; i < routeN; i++) {
+    int x0, y0, x1, y1;
+    px(routeLat[i - 1], routeLon[i - 1], x0, y0);
+    px(routeLat[i], routeLon[i], x1, y1);
+    if (off(x0, y0, x1, y1)) continue;
+    for (int o = -1; o <= 1; o++) { rnd->drawLine(x0 + o, y0, x1 + o, y1, C_BLUE); rnd->drawLine(x0, y0 + o, x1, y1 + o, C_BLUE); }
+  }
+  if (routeActive && stepN && stepNext < stepN) {
+    int x, y; px(steps[stepNext].lat, steps[stepNext].lon, x, y);
+    rnd->fillCircle(x, y, 5, C_WHITE); rnd->drawCircle(x, y, 5, C_INK);
+  }
+  if (routeN > 1) {
+    int x, y; px(routeLat[routeN - 1], routeLon[routeN - 1], x, y);
+    rnd->fillCircle(x, y, 6, C_GREEN); rnd->drawCircle(x, y, 6, C_INK);
+  }
+  if (hasPosition()) {
+    rnd->fillTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, C_INK);
+    rnd->drawTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, C_WHITE);
+  }
 }
 
-static void drawRound() {
-  if (!roundOk) return;
+static void drawRoundFrame() {
   const int c = RW / 2;
-  rnd->fillScreen(C_WHITE);
-  rnd->fillArc(c, c, 119, 113, 0, 360, C_BLUE);
-
-  // compass ring, turned so the way you are heading sits at the top
-  float head = myCourse;
-  for (int d = 0; d < 360; d += 15) {
-    float a = (d - head - 90) * 0.017453292519943295f;
-    int r0 = (d % 90 == 0) ? 98 : (d % 45 == 0 ? 102 : 106);
-    int x0 = c + (int)(cosf(a) * r0), y0 = c + (int)(sinf(a) * r0);
-    int x1 = c + (int)(cosf(a) * 111), y1 = c + (int)(sinf(a) * 111);
-    rnd->drawLine(x0, y0, x1, y1, d % 90 == 0 ? C_INK : C_GREY);
-  }
-  static const char *card[4] = { "N", "E", "S", "W" };
-  for (int i = 0; i < 4; i++) {
-    float a = (i * 90 - head - 90) * 0.017453292519943295f;
-    int x = c + (int)(cosf(a) * 86) - 5, y = c + (int)(sinf(a) * 86) - 7;
-    rnd->setTextSize(2); rnd->setTextColor(i == 0 ? C_RED : C_INK);
-    rnd->setCursor(x, y); rnd->print(card[i]);
-  }
-  // fixed mark at the top for straight ahead
-  rnd->fillTriangle(c, 14, c - 6, 4, c + 6, 4, C_INK);
-
-  // pointer to the next turn
-  char dist[24] = "";
-  if (routeActive && stepN && stepNext < stepN && hasPosition()) {
-    float b = bearingTo(posLat(), posLon(), steps[stepNext].lat, steps[stepNext].lon);
-    float a = (b - head - 90) * 0.017453292519943295f;
-    int tx = c + (int)(cosf(a) * 110), ty = c + (int)(sinf(a) * 110);
-    int lx = c + (int)(cosf(a + 0.13f) * 92), ly = c + (int)(sinf(a + 0.13f) * 92);
-    int mx = c + (int)(cosf(a - 0.13f) * 92), my = c + (int)(sinf(a - 0.13f) * 92);
-    rnd->fillTriangle(tx, ty, lx, ly, mx, my, C_BLUE);
-    rnd->drawTriangle(tx, ty, lx, ly, mx, my, C_INK);
-    float dn = (haveFix && distNext >= 0) ? distNext : phoneDistNext;
-    distText(dn, dist, sizeof(dist));
-  }
-
-  // speed in the middle
-  char sp[8];
-  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
-  else snprintf(sp, sizeof(sp), "--");
-  rndCenterText(sp, c - 30, 6, C_INK);
-  rndCenterText("mph", c + 22, 2, C_BLUE);
-  if (dist[0]) rndCenterText(dist, c - 52, 2, C_BLUE);
-  else if (!haveFix) rndCenterText(gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none", c - 48, 1, C_RED);
-
-  // road roughness arc along the bottom, filling left to right
-  rnd->fillArc(c, c, 78, 70, 35, 145, C_PALE);
-  float frac = constrain(roughNow / 200.0f, 0.0f, 1.0f);
+  // blue rim, with the bottom stretch colored by how rough the road is right now
+  rnd->fillArc(c, c, 119, 114, 0, 360, C_BLUE);
   uint16_t rc = roughNow < 60 ? C_GREEN : (roughNow < 140 ? C_ORANGE : C_RED);
-  if (frac > 0.01f) rnd->fillArc(c, c, 78, 70, 145 - frac * 110, 145, rc);
-
-  // link and sensor dots
-  rnd->fillCircle(c - 16, c + 52, 4, haveFix ? C_GREEN : C_RED);
-  rnd->fillCircle(c, c + 52, 4, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
-  rnd->fillCircle(c + 16, c + 52, 4, imuOk ? C_INK : C_GREY);
-
+  float frac = constrain(roughNow / 200.0f, 0.0f, 1.0f);
+  if (frac > 0.01f) rnd->fillArc(c, c, 119, 114, 90 - frac * 50, 90 + frac * 50, rc);
   if (strobeUntil > millis()) {
     static const uint16_t bands[6] = { 0xF800, 0xFD20, 0xFFE0, 0x07E0, 0x041F, 0xA81F };
     int k = (millis() / 70) % 6;
     for (int i = 0; i < 6; i++) rnd->fillArc(c, c, 119 - i * 3, 117 - i * 3, 0, 360, bands[(k + i) % 6]);
   }
   if (noticeUntil > millis()) {
-    rnd->fillRoundRect(30, c + 64, RW - 60, 22, 6, C_BLUE);
+    rnd->fillRoundRect(28, c + 46, RW - 56, 24, 6, C_BLUE);
     rnd->setTextSize(1); rnd->setTextColor(C_WHITE);
-    int w = strlen(notice) * 6; if (w > RW - 70) w = RW - 70;
-    rnd->setCursor((RW - w) / 2, c + 71); rnd->print(notice);
+    char n[30]; strncpy(n, notice, 29); n[29] = 0;
+    int w = strlen(n) * 6;
+    rnd->setCursor((RW - w) / 2, c + 54); rnd->print(n);
   }
+}
+
+// Directions view: distance and turn across the top, heading up map in the middle, speed and miles to go below.
+static void drawRoundNav() {
+  const int c = RW / 2;
+  char a[24], b[32];
+  rnd->fillScreen(C_WHITE);
+  drawMapRound(c, 168, 56);
+  rnd->fillRect(0, 0, RW, 106, C_WHITE);
+  rnd->drawFastHLine(20, 106, RW - 40, C_LINE);
+  rnd->fillRect(0, 194, RW, RW - 194, C_WHITE);
+  rnd->drawFastHLine(20, 194, RW - 40, C_LINE);
+
+  const char *t = turnText;
+  if (haveFix && routeActive && stepN && stepNext < stepN) t = steps[stepNext].text;
+  float dn = (haveFix && distNext >= 0) ? distNext : phoneDistNext;
+  float dl = (haveFix && distLeft >= 0) ? distLeft : phoneDistLeft;
+  distText(dn, a, sizeof(a));
+  rndCenterText(a, 24, 3, C_BLUE);
+  static const int widths[3] = { 168, 192, 204 };
+  rndWrapCentered(t[0] ? t : "Getting a route", 52, 2, C_INK, widths, 3);
+
+  snprintf(b, sizeof(b), "%d mph", (int)roundf(mySpeed * 2.23694f));
+  rndCenterText(b, 199, 2, C_INK);
+  if (dl >= 0) { distText(dl, a, sizeof(a)); snprintf(b, sizeof(b), "%s to go", a); rndCenterText(b, 218, 1, C_GREY); }
+  rnd->fillCircle(c - 54, 206, 4, haveFix ? C_GREEN : C_RED);
+  rnd->fillCircle(c + 54, 206, 4, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
+  drawRoundFrame();
   rnd->flush();
 }
 
-// ---------- main ----------
+// Gauge view when there is no route: heading up compass ring, speed in the middle, the map behind it.
+static void drawRoundGauge() {
+  const int c = RW / 2;
+  rnd->fillScreen(C_WHITE);
+  drawMapRound(c, c, 100);
+  rnd->fillCircle(c, c - 4, 46, C_WHITE);
+  float head = mapHeading;
+  for (int d = 0; d < 360; d += 15) {
+    float a = (d - head - 90) * 0.017453292519943295f;
+    int r0 = (d % 90 == 0) ? 98 : (d % 45 == 0 ? 102 : 106);
+    rnd->drawLine(c + (int)(cosf(a) * r0), c + (int)(sinf(a) * r0), c + (int)(cosf(a) * 111), c + (int)(sinf(a) * 111), d % 90 == 0 ? C_INK : C_GREY);
+  }
+  static const char *card[4] = { "N", "E", "S", "W" };
+  for (int i = 0; i < 4; i++) {
+    float a = (i * 90 - head - 90) * 0.017453292519943295f;
+    rnd->setTextSize(2); rnd->setTextColor(i == 0 ? C_RED : C_INK);
+    rnd->setCursor(c + (int)(cosf(a) * 86) - 5, c + (int)(sinf(a) * 86) - 7); rnd->print(card[i]);
+  }
+  rnd->fillTriangle(c, 14, c - 6, 4, c + 6, 4, C_INK);
+  char sp[8];
+  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
+  else snprintf(sp, sizeof(sp), "--");
+  rndCenterText(sp, c - 34, 5, C_INK);
+  rndCenterText("mph", c + 10, 2, C_BLUE);
+  if (!haveFix) rndCenterText(gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none", c + 30, 1, C_RED);
+  rnd->fillCircle(c - 12, c + 64, 3, haveFix ? C_GREEN : C_RED);
+  rnd->fillCircle(c, c + 64, 3, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
+  rnd->fillCircle(c + 12, c + 64, 3, imuOk ? C_INK : C_GREY);
+  drawRoundFrame();
+  rnd->flush();
+}
+
+static void drawRound() {
+  if (!roundOk) return;
+  if (routeActive || turnText[0]) drawRoundNav(); else drawRoundGauge();
+}
+
+// Watches for a new turn coming up and runs the signal light.
+static int lastStepSeen = -1;
+static uint32_t lastTurnHash = 0;
+static uint16_t lightShown = 1;
+static void lightTick() {
+  if (routeActive || turnText[0]) {
+    uint32_t hsh = 5381;
+    for (const char *q = turnText; *q; q++) hsh = hsh * 33 + (uint8_t)*q;
+    int st = (haveFix && routeActive) ? stepNext : -1;
+    if ((st != lastStepSeen && st >= 0) || (st < 0 && hsh != lastTurnHash && turnText[0])) flashLight(C_BLUE, 3);
+    lastStepSeen = st; lastTurnHash = hsh;
+  } else { lastStepSeen = -1; lastTurnHash = 0; }
+
+  uint16_t want = 0;
+  unsigned long now = millis();
+  if (strobeUntil > now) {
+    static const uint16_t bands[6] = { 0xF800, 0xFD20, 0xFFE0, 0x07E0, 0x041F, 0xA81F };
+    want = bands[(now / 120) % 6];
+  } else if (lightBlinks > 0) {
+    unsigned long t = now - lightStart;
+    if (t < (unsigned long)lightBlinks * 400UL) want = (t % 400) < 250 ? lightColor : 0;
+    else lightBlinks = 0;
+  }
+  if (want == lightShown) return;
+  lightShown = want;
+  if (want) {
+    panel->fillScreen(want);
+    analogWrite(PIN_LCD_BL, brightness);
+    uint8_t r = ((want >> 11) & 0x1F) << 3, g = ((want >> 5) & 0x3F) << 2, bl = (want & 0x1F) << 3;
+    rgbLedWrite(PIN_RGB, r / 4, g / 4, bl / 4);
+  } else {
+    analogWrite(PIN_LCD_BL, 0);
+    panel->fillScreen(0x0000);
+    rgbLedWrite(PIN_RGB, 0, 0, 0);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(PIN_LCD_BL, OUTPUT);
-  analogWrite(PIN_LCD_BL, brightness);
-  gfx->begin(40000000);
-  gfx->fillScreen(C_WHITE);
-  gfx->setTextSize(2); gfx->setTextColor(C_BLUE); gfx->setCursor(6, 140); gfx->print("FT Companion");
-  gfx->setTextSize(1); gfx->setTextColor(C_GREY); gfx->setCursor(6, 164); gfx->print("firmware " FTC_VERSION);
-  gfx->flush();
-  // Round screen: started after the main screen, it adds its own two pins to the same SPI controller.
+  analogWrite(PIN_LCD_BL, 0);
+  panel->begin(40000000);
+  panel->fillScreen(0x0000);
+  rgbLedWrite(PIN_RGB, 0, 0, 0);
+  // Round screen: started after the small screen, it adds its own two pins to the same SPI controller.
   roundOk = rnd->begin(40000000);
   if (roundOk) {
     rnd->fillScreen(C_WHITE);
-    rnd->fillArc(RW / 2, RW / 2, 119, 113, 0, 360, C_BLUE);
-    rndCenterText("FT Companion", RW / 2 - 8, 2, C_BLUE);
+    rnd->fillArc(RW / 2, RW / 2, 119, 114, 0, 360, C_BLUE);
+    rndCenterText("FT Companion", RW / 2 - 14, 2, C_BLUE);
+    rndCenterText("firmware " FTC_VERSION, RW / 2 + 8, 1, C_GREY);
     rnd->flush();
   }
+  flashLight(C_BLUE, 2);
   cmdQueue = xQueueCreate(48, CMD_LEN);
   GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
   imuStart();
@@ -777,6 +761,7 @@ void loop() {
   usbTick();
   gpsTick();
   imuTick();
-  if (millis() - lastDraw > (strobeUntil > millis() ? 60UL : 200UL)) { drawScreen(); drawRound(); lastDraw = millis(); }
+  if (millis() - lastDraw > (strobeUntil > millis() ? 60UL : 200UL)) { drawRound(); lastDraw = millis(); }
+  lightTick();
   delay(1);
 }

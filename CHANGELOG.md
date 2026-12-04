@@ -1,5 +1,7 @@
 Field Twin changelog
 
+2026-12-03, v2026.12.03. The Field Twin Companion shows directions on its round screen now: distance and the next turn across the top, a heading up map with the route in the middle, speed and miles to go below. The small screen and the board light flash a color for a new turn, notices, arrival, going off route and Field Chat. The round screen moved to the left header pins and the accelerometer to GPIO18 and GPIO19.
+
 2026-12-02, v2026.12.02. The Field Twin Companion drives a round screen as a gauge beside its main screen, with a heading up compass, speed, a pointer to the next turn and a road roughness arc. It reads the LIS3DH accelerometer board, and its GPS works with the two data wires in either order.
 
 2026-11-27, v2026.11.27. Added a ticket clock that logs time on site on the ticket and syncs it. Added a work clock, so every locker visit logs itself with no ticket needed.
