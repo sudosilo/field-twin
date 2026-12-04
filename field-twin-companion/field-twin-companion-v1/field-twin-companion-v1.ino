@@ -24,7 +24,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1.3"
+#define FTC_VERSION "v1.4"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -547,6 +547,18 @@ static float bearingTo(double aLat, double aLon, double bLat, double bLon) {
   return b < 0 ? b + 360 : b;
 }
 
+// Status words instead of dots: each one is colored when that part is working and grey when it is not.
+static void drawStatusWords(int y) {
+  const char *g = "GPS", *p = (bleLinked || usbLinked()) ? "PHONE" : "NO PHONE", *b = "BUMPS";
+  int w = (strlen(g) + strlen(p) + strlen(b) + 4) * 6;
+  int x = (RW - w) / 2;
+  rnd->fillRect(x - 3, y - 2, w + 6, 12, C_WHITE);
+  rnd->setTextSize(1);
+  rnd->setCursor(x, y); rnd->setTextColor(haveFix ? C_GREEN : C_RED); rnd->print(g);
+  rnd->print("  "); rnd->setTextColor((bleLinked || usbLinked()) ? C_BLUE : C_GREY); rnd->print(p);
+  rnd->print("  "); rnd->setTextColor(imuOk ? C_INK : C_GREY); rnd->print(b);
+}
+
 // Heading up map: the way you are driving points to the top of the screen, your arrow sits below the middle so more
 // road ahead shows, and the scale zooms so the next turn fits.
 static float mapHeading = 0;
@@ -582,6 +594,8 @@ static void drawMapRound(int cx, int cy, float aheadPx) {
       px(streetLat[i - 1], streetLon[i - 1], x0, y0);
       px(streetLat[i], streetLon[i], x1, y1);
       if (off(x0, y0, x1, y1)) continue;
+      // a jump longer than the screen means a dropped message joined two streets; skip it
+      if (abs(x1 - x0) > RW || abs(y1 - y0) > RW) continue;
       rnd->drawLine(x0, y0, x1, y1, col);
       if (streetMajor[w]) { rnd->drawLine(x0 + 1, y0, x1 + 1, y1, col); rnd->drawLine(x0, y0 + 1, x1, y1 + 1, col); }
     }
@@ -655,8 +669,6 @@ static void drawRoundNav() {
   snprintf(b, sizeof(b), "%d mph", (int)roundf(mySpeed * 2.23694f));
   rndCenterText(b, 199, 2, C_INK);
   if (dl >= 0) { distText(dl, a, sizeof(a)); snprintf(b, sizeof(b), "%s to go", a); rndCenterText(b, 218, 1, C_GREY); }
-  rnd->fillCircle(c - 54, 206, 4, haveFix ? C_GREEN : C_RED);
-  rnd->fillCircle(c + 54, 206, 4, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
   drawRoundFrame();
   rnd->flush();
 }
@@ -666,8 +678,9 @@ static void drawRoundGauge() {
   const int c = RW / 2;
   rnd->fillScreen(C_WHITE);
   drawMapRound(c, c, 100);
-  rnd->fillCircle(c, c - 4, 46, C_WHITE);
   float head = mapHeading;
+  // clear the outer band so the compass letters sit on white
+  rnd->fillArc(c, c, 113, 94, 0, 360, C_WHITE);
   for (int d = 0; d < 360; d += 15) {
     float a = (d - head - 90) * 0.017453292519943295f;
     int r0 = (d % 90 == 0) ? 98 : (d % 45 == 0 ? 102 : 106);
@@ -677,18 +690,22 @@ static void drawRoundGauge() {
   for (int i = 0; i < 4; i++) {
     float a = (i * 90 - head - 90) * 0.017453292519943295f;
     rnd->setTextSize(2); rnd->setTextColor(i == 0 ? C_RED : C_INK);
-    rnd->setCursor(c + (int)(cosf(a) * 86) - 5, c + (int)(sinf(a) * 86) - 7); rnd->print(card[i]);
+    rnd->setCursor(c + (int)(cosf(a) * 82) - 5, c + (int)(sinf(a) * 82) - 7); rnd->print(card[i]);
   }
   rnd->fillTriangle(c, 14, c - 6, 4, c + 6, 4, C_INK);
-  char sp[8];
-  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
-  else snprintf(sp, sizeof(sp), "--");
-  rndCenterText(sp, c - 34, 5, C_INK);
-  rndCenterText("mph", c + 10, 2, C_BLUE);
-  if (!haveFix) rndCenterText(gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none", c + 30, 1, C_RED);
-  rnd->fillCircle(c - 12, c + 64, 3, haveFix ? C_GREEN : C_RED);
-  rnd->fillCircle(c, c + 64, 3, (bleLinked || usbLinked()) ? C_BLUE : C_GREY);
-  rnd->fillCircle(c + 12, c + 64, 3, imuOk ? C_INK : C_GREY);
+  // small speed tag under your arrow
+  char sp[12];
+  if (hasPosition()) snprintf(sp, sizeof(sp), "%d mph", (int)roundf(mySpeed * 2.23694f));
+  else snprintf(sp, sizeof(sp), "-- mph");
+  rnd->fillRoundRect(c - 34, c + 22, 68, 22, 6, C_WHITE);
+  rnd->drawRoundRect(c - 34, c + 22, 68, 22, 6, C_BLUE);
+  rndCenterText(sp, c + 26, 2, C_INK);
+  if (!haveFix) {
+    const char *g = gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none";
+    rnd->fillRect(c - 32, c + 48, 64, 10, C_WHITE);
+    rndCenterText(g, c + 49, 1, C_RED);
+  }
+  drawStatusWords(c + 64);
   drawRoundFrame();
   rnd->flush();
 }
@@ -752,7 +769,7 @@ void setup() {
     rnd->flush();
   }
   flashLight(C_BLUE, 2);
-  cmdQueue = xQueueCreate(48, CMD_LEN);
+  cmdQueue = xQueueCreate(128, CMD_LEN);
   GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
   imuStart();
   bleStart();
