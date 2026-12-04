@@ -24,7 +24,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1.4"
+#define FTC_VERSION "v1.5"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -262,6 +262,8 @@ static void bleStart() {
 // WP|lat,lon;...     add points to the current street
 // N|text             show a short notice
 // F                  Field Chat message: rainbow flash for a moment
+uint32_t clockBase = 0;      // unix time from the GPS or the phone
+unsigned long clockAt = 0;   // millis() when clockBase was set
 float phoneHeading = 0;
 unsigned long phoneHeadingAt = 0;
 static void handleCommand(char *c) {
@@ -312,6 +314,7 @@ static void handleCommand(char *c) {
   if (c[0] == 'B' && c[1] == '|') { brightness = constrain(atoi(c + 2), 10, 255); return; }
   if (c[0] == 'N' && c[1] == '|') { showNotice(c + 2, 5000); return; }
   if (c[0] == 'F') { strobeUntil = millis() + 1500; return; }
+  if (c[0] == 'Z' && c[1] == '|') { clockBase = (uint32_t)atol(c + 2); clockAt = millis(); return; }
   if (c[0] == 'C' && c[1] == '|') { phoneHeading = atof(c + 2); phoneHeadingAt = millis(); return; }
 }
 
@@ -499,6 +502,16 @@ static void gpsTick() {
   }
   if (gps.location.isValid() && gps.location.age() > 5000) haveFix = false;
   if (gps.satellites.isValid()) mySats = gps.satellites.value();
+  if (gps.date.isValid() && gps.time.isValid() && gps.date.year() >= 2024 && gps.time.age() < 2000 && millis() - clockAt > 60000) {
+    // days since 1970 from the calendar date
+    int y = gps.date.year(), m = gps.date.month(), d = gps.date.day();
+    y -= m <= 2; int era = y / 400; int yoe = y - era * 400;
+    int doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    long days = (long)era * 146097 + doe - 719468;
+    clockBase = (uint32_t)(days * 86400L + gps.time.hour() * 3600L + gps.time.minute() * 60L + gps.time.second());
+    clockAt = millis();
+  }
   if (haveFix && millis() - lastPosSent > 1000) {
     char m[96];
     snprintf(m, sizeof(m), "P|%.6f|%.6f|%.1f|%.0f|%d", myLat, myLon, mySpeed, myCourse, mySats);
@@ -508,65 +521,78 @@ static void gpsTick() {
 }
 
 // ---------- drawing ----------
+// ---------- day and night ----------
+// The round screen goes dark when the sun is down where you are, worked out from the clock and your position, the way
+// a car dashboard does. It does not follow the phone's own dark mode.
+uint16_t T_BG = C_WHITE, T_INK = C_INK, T_MINOR = C_LINE, T_MAJOR = C_GREY, T_DIM = C_GREY, T_BLUE = C_BLUE;
+bool nightNow = false;
+static float sunElevation(double lat, double lon, uint32_t t) {
+  const double k = 0.017453292519943295;
+  double d = t / 86400.0 - 10957.5;  // days since the start of the year 2000
+  double g = fmod(357.529 + 0.98560028 * d, 360.0) * k;
+  double q = fmod(280.459 + 0.98564736 * d, 360.0);
+  double L = (q + 1.915 * sin(g) + 0.020 * sin(2 * g)) * k;
+  double e = (23.439 - 0.00000036 * d) * k;
+  double ra = atan2(cos(e) * sin(L), cos(L));
+  double dec = asin(sin(e) * sin(L));
+  double gmst = fmod(18.697374558 + 24.06570982441908 * d, 24.0) * 15.0;
+  double ha = (gmst + lon) * k - ra;
+  return (float)(asin(sin(lat * k) * sin(dec) + cos(lat * k) * cos(dec) * cos(ha)) / k);
+}
+static void themeTick() {
+  if (!clockAt) return;
+  uint32_t now = clockBase + (millis() - clockAt) / 1000;
+  double la = hasPosition() ? posLat() : 36.1, lo = hasPosition() ? posLon() : -115.0;
+  float el = sunElevation(la, lo, now);
+  // a small gap between the two switch points stops it flicking back and forth at dusk
+  if (!nightNow && el < -3.0f) nightNow = true;
+  else if (nightNow && el > -1.0f) nightNow = false;
+  if (nightNow) { T_BG = 0x0841; T_INK = 0xDEFB; T_MINOR = 0x2124; T_MAJOR = 0x52AA; T_DIM = 0x7BCF; T_BLUE = 0x3D3F; }
+  else { T_BG = C_WHITE; T_INK = C_INK; T_MINOR = C_LINE; T_MAJOR = C_GREY; T_DIM = C_GREY; T_BLUE = C_BLUE; }
+}
+
 static void rndCenterText(const char *t, int y, int size, uint16_t col) {
   rnd->setTextSize(size); rnd->setTextColor(col);
   int w = strlen(t) * 6 * size;
   rnd->setCursor((RW - w) / 2, y); rnd->print(t);
 }
+static void rndTextAt(const char *t, int cx, int y, int size, uint16_t col) {
+  rnd->setTextSize(size); rnd->setTextColor(col);
+  rnd->setCursor(cx - (int)strlen(t) * 3 * size, y); rnd->print(t);
+}
 
 // Word wraps centered lines, each line with its own width so text stays inside the circle.
 static void rndWrapCentered(const char *t, int y, int size, uint16_t col, const int *widths, int maxLines) {
   int lh = 8 * size + 2;
-  char line[40];
+  char line[48];
   const char *p = t;
   int lines = 0;
   while (*p && lines < maxLines) {
     while (*p == ' ') p++;
     int perLine = widths[lines] / (6 * size);
+    if (perLine > 44) perLine = 44;
     int len = strlen(p);
     int take = len <= perLine ? len : perLine;
     if (len > perLine) {
       int cut = take; while (cut > 0 && p[cut] != ' ') cut--;
       if (cut > 0) take = cut;
-      if (lines == maxLines - 1 && take > 2) { take = perLine - 2; }
+      if (lines == maxLines - 1) take = perLine - 2;
     }
-    if (take > 39) take = 39;
     memcpy(line, p, take); line[take] = 0;
-    if (lines == maxLines - 1 && (int)strlen(p) > take) { int l = strlen(line); if (l < 38) { line[l] = '.'; line[l + 1] = '.'; line[l + 2] = 0; } }
+    if (lines == maxLines - 1 && (int)strlen(p) > take) { int l = strlen(line); line[l] = '.'; line[l + 1] = '.'; line[l + 2] = 0; }
     rndCenterText(line, y + lines * lh, size, col);
     p += take;
     lines++;
   }
 }
 
-static float bearingTo(double aLat, double aLon, double bLat, double bLon) {
-  const double k = 0.017453292519943295;
-  double y = sin((bLon - aLon) * k) * cos(bLat * k);
-  double x = cos(aLat * k) * sin(bLat * k) - sin(aLat * k) * cos(bLat * k) * cos((bLon - aLon) * k);
-  float b = (float)(atan2(y, x) / k);
-  return b < 0 ? b + 360 : b;
-}
-
-// Status words instead of dots: each one is colored when that part is working and grey when it is not.
-static void drawStatusWords(int y) {
-  const char *g = "GPS", *p = (bleLinked || usbLinked()) ? "PHONE" : "NO PHONE", *b = "BUMPS";
-  int w = (strlen(g) + strlen(p) + strlen(b) + 4) * 6;
-  int x = (RW - w) / 2;
-  rnd->fillRect(x - 3, y - 2, w + 6, 12, C_WHITE);
-  rnd->setTextSize(1);
-  rnd->setCursor(x, y); rnd->setTextColor(haveFix ? C_GREEN : C_RED); rnd->print(g);
-  rnd->print("  "); rnd->setTextColor((bleLinked || usbLinked()) ? C_BLUE : C_GREY); rnd->print(p);
-  rnd->print("  "); rnd->setTextColor(imuOk ? C_INK : C_GREY); rnd->print(b);
-}
-
-// Heading up map: the way you are driving points to the top of the screen, your arrow sits below the middle so more
-// road ahead shows, and the scale zooms so the next turn fits.
+// Heading up map: the way you are driving points to the top of the screen, and the scale zooms so the next turn fits.
 static float mapHeading = 0;
 static void drawMapRound(int cx, int cy, float aheadPx) {
   double cLat, cLon;
   if (hasPosition()) { cLat = posLat(); cLon = posLon(); }
   else if (routeN) { cLat = routeLat[0]; cLon = routeLon[0]; }
-  else { rndCenterText("waiting for GPS", cy - 4, 1, C_GREY); return; }
+  else { rndCenterText("waiting for GPS", cy - 4, 1, T_DIM); return; }
   // Driving, the GPS course is the heading. Parked or without a GPS fix, the phone's compass says where north is.
   if (haveFix && mySpeed > 1.5f) mapHeading = myCourse;
   else if (phoneHeadingAt && millis() - phoneHeadingAt < 6000) mapHeading = phoneHeading;
@@ -588,7 +614,7 @@ static void drawMapRound(int cx, int cy, float aheadPx) {
   };
   for (int w = 0; w < streetN; w++) {
     int a = streetStart[w], b = (w + 1 < streetN) ? streetStart[w + 1] : streetPtN;
-    uint16_t col = streetMajor[w] ? C_GREY : C_LINE;
+    uint16_t col = streetMajor[w] ? T_MAJOR : T_MINOR;
     for (int i = a + 1; i < b; i++) {
       int x0, y0, x1, y1;
       px(streetLat[i - 1], streetLon[i - 1], x0, y0);
@@ -609,109 +635,121 @@ static void drawMapRound(int cx, int cy, float aheadPx) {
     px(routeLat[i - 1], routeLon[i - 1], x0, y0);
     px(routeLat[i], routeLon[i], x1, y1);
     if (off(x0, y0, x1, y1)) continue;
-    for (int o = -1; o <= 1; o++) { rnd->drawLine(x0 + o, y0, x1 + o, y1, C_BLUE); rnd->drawLine(x0, y0 + o, x1, y1 + o, C_BLUE); }
+    for (int o = -1; o <= 1; o++) { rnd->drawLine(x0 + o, y0, x1 + o, y1, T_BLUE); rnd->drawLine(x0, y0 + o, x1, y1 + o, T_BLUE); }
   }
   if (routeActive && stepN && stepNext < stepN) {
     int x, y; px(steps[stepNext].lat, steps[stepNext].lon, x, y);
-    rnd->fillCircle(x, y, 5, C_WHITE); rnd->drawCircle(x, y, 5, C_INK);
+    rnd->fillCircle(x, y, 5, T_BG); rnd->drawCircle(x, y, 5, T_INK);
   }
   if (routeN > 1) {
     int x, y; px(routeLat[routeN - 1], routeLon[routeN - 1], x, y);
-    rnd->fillCircle(x, y, 6, C_GREEN); rnd->drawCircle(x, y, 6, C_INK);
+    rnd->fillCircle(x, y, 6, C_GREEN); rnd->drawCircle(x, y, 6, T_INK);
   }
   if (hasPosition()) {
-    rnd->fillTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, C_INK);
-    rnd->drawTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, C_WHITE);
+    rnd->fillTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, T_BLUE);
+    rnd->drawTriangle(cx, cy - 11, cx - 8, cy + 7, cx + 8, cy + 7, T_INK);
   }
+}
+
+// Small corner readouts along the rim, so the middle stays clear for the map.
+// Speed: a small number with mph under it.
+static void drawSpeedAt(int cx, int cy) {
+  char sp[8];
+  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
+  else snprintf(sp, sizeof(sp), "--");
+  int w = strlen(sp) * 12;
+  rnd->fillRoundRect(cx - w / 2 - 4, cy - 3, w + 8, 28, 4, T_BG);
+  rndTextAt(sp, cx, cy, 2, T_INK);
+  rndTextAt("mph", cx, cy + 17, 1, T_DIM);
+}
+// Signal: bars in blue when the phone is linked, grey when not, and a dot that is green with a GPS fix, red without.
+static void drawSignalAt(int cx, int cy) {
+  bool linked = bleLinked || usbLinked();
+  rnd->fillRoundRect(cx - 14, cy - 3, 28, 18, 4, T_BG);
+  for (int i = 0; i < 3; i++) {
+    int h = 4 + i * 4;
+    rnd->fillRect(cx - 10 + i * 5, cy + 12 - h, 3, h, linked ? T_BLUE : T_DIM);
+  }
+  rnd->fillCircle(cx + 9, cy + 8, 3, haveFix ? C_GREEN : C_RED);
 }
 
 static void drawRoundFrame() {
   const int c = RW / 2;
-  // blue rim, with the bottom stretch colored by how rough the road is right now
-  rnd->fillArc(c, c, 119, 114, 0, 360, C_BLUE);
-  uint16_t rc = roughNow < 60 ? C_GREEN : (roughNow < 140 ? C_ORANGE : C_RED);
-  float frac = constrain(roughNow / 200.0f, 0.0f, 1.0f);
-  if (frac > 0.01f) rnd->fillArc(c, c, 119, 114, 90 - frac * 50, 90 + frac * 50, rc);
+  rnd->fillArc(c, c, 119, 116, 0, 360, T_BLUE);
   if (strobeUntil > millis()) {
     static const uint16_t bands[6] = { 0xF800, 0xFD20, 0xFFE0, 0x07E0, 0x041F, 0xA81F };
     int k = (millis() / 70) % 6;
     for (int i = 0; i < 6; i++) rnd->fillArc(c, c, 119 - i * 3, 117 - i * 3, 0, 360, bands[(k + i) % 6]);
   }
   if (noticeUntil > millis()) {
-    rnd->fillRoundRect(28, c + 46, RW - 56, 24, 6, C_BLUE);
+    rnd->fillRoundRect(34, c + 58, RW - 68, 20, 6, T_BLUE);
     rnd->setTextSize(1); rnd->setTextColor(C_WHITE);
-    char n[30]; strncpy(n, notice, 29); n[29] = 0;
+    char n[28]; strncpy(n, notice, 27); n[27] = 0;
     int w = strlen(n) * 6;
-    rnd->setCursor((RW - w) / 2, c + 54); rnd->print(n);
+    rnd->setCursor((RW - w) / 2, c + 64); rnd->print(n);
   }
 }
 
-// Directions view: distance and turn across the top, heading up map in the middle, speed and miles to go below.
+// Directions view: distance and turn in a small band at the top, the heading up map fills the rest, speed sits in
+// the lower left of the rim, the signal in the lower right, and miles left along the bottom.
 static void drawRoundNav() {
   const int c = RW / 2;
   char a[24], b[32];
-  rnd->fillScreen(C_WHITE);
-  drawMapRound(c, 168, 56);
-  rnd->fillRect(0, 0, RW, 106, C_WHITE);
-  rnd->drawFastHLine(20, 106, RW - 40, C_LINE);
-  rnd->fillRect(0, 194, RW, RW - 194, C_WHITE);
-  rnd->drawFastHLine(20, 194, RW - 40, C_LINE);
+  rnd->fillScreen(T_BG);
+  drawMapRound(c, 150, 70);
+  rnd->fillRect(0, 0, RW, 72, T_BG);
+  rnd->drawFastHLine(40, 72, RW - 80, T_MINOR);
 
   const char *t = turnText;
   if (haveFix && routeActive && stepN && stepNext < stepN) t = steps[stepNext].text;
   float dn = (haveFix && distNext >= 0) ? distNext : phoneDistNext;
   float dl = (haveFix && distLeft >= 0) ? distLeft : phoneDistLeft;
   distText(dn, a, sizeof(a));
-  rndCenterText(a, 24, 3, C_BLUE);
-  static const int widths[3] = { 168, 192, 204 };
-  rndWrapCentered(t[0] ? t : "Getting a route", 52, 2, C_INK, widths, 3);
+  rndCenterText(a, 22, 2, T_BLUE);
+  static const int widths[2] = { 168, 186 };
+  rndWrapCentered(t[0] ? t : "Getting a route", 44, 1, T_INK, widths, 2);
 
-  snprintf(b, sizeof(b), "%d mph", (int)roundf(mySpeed * 2.23694f));
-  rndCenterText(b, 199, 2, C_INK);
-  if (dl >= 0) { distText(dl, a, sizeof(a)); snprintf(b, sizeof(b), "%s to go", a); rndCenterText(b, 218, 1, C_GREY); }
+  drawSpeedAt(58, 168);
+  drawSignalAt(182, 166);
+  if (dl >= 0) {
+    distText(dl, a, sizeof(a)); snprintf(b, sizeof(b), "%s left", a);
+    rnd->fillRect(c - (int)strlen(b) * 3 - 3, 202, strlen(b) * 6 + 6, 11, T_BG);
+    rndTextAt(b, c, 204, 1, T_DIM);
+  }
   drawRoundFrame();
   rnd->flush();
 }
 
-// Gauge view when there is no route: heading up compass ring, speed in the middle, the map behind it.
+// Map view when there is no route: heading up map with small compass letters on the rim, speed in the upper left,
+// signal in the upper right.
 static void drawRoundGauge() {
   const int c = RW / 2;
-  rnd->fillScreen(C_WHITE);
+  rnd->fillScreen(T_BG);
   drawMapRound(c, c, 100);
   float head = mapHeading;
-  // clear the outer band so the compass letters sit on white
-  rnd->fillArc(c, c, 113, 94, 0, 360, C_WHITE);
-  for (int d = 0; d < 360; d += 15) {
+  rnd->fillArc(c, c, 115, 102, 0, 360, T_BG);
+  for (int d = 0; d < 360; d += 30) {
     float a = (d - head - 90) * 0.017453292519943295f;
-    int r0 = (d % 90 == 0) ? 98 : (d % 45 == 0 ? 102 : 106);
-    rnd->drawLine(c + (int)(cosf(a) * r0), c + (int)(sinf(a) * r0), c + (int)(cosf(a) * 111), c + (int)(sinf(a) * 111), d % 90 == 0 ? C_INK : C_GREY);
+    int r0 = (d % 90 == 0) ? 106 : 110;
+    rnd->drawLine(c + (int)(cosf(a) * r0), c + (int)(sinf(a) * r0), c + (int)(cosf(a) * 114), c + (int)(sinf(a) * 114), T_DIM);
   }
   static const char *card[4] = { "N", "E", "S", "W" };
   for (int i = 0; i < 4; i++) {
     float a = (i * 90 - head - 90) * 0.017453292519943295f;
-    rnd->setTextSize(2); rnd->setTextColor(i == 0 ? C_RED : C_INK);
-    rnd->setCursor(c + (int)(cosf(a) * 82) - 5, c + (int)(sinf(a) * 82) - 7); rnd->print(card[i]);
+    int x = c + (int)(cosf(a) * 98), y = c + (int)(sinf(a) * 98);
+    rnd->fillCircle(x, y, 6, T_BG);
+    rnd->setTextSize(1); rnd->setTextColor(i == 0 ? C_RED : T_INK);
+    rnd->setCursor(x - 2, y - 3); rnd->print(card[i]);
   }
-  rnd->fillTriangle(c, 14, c - 6, 4, c + 6, 4, C_INK);
-  // small speed tag under your arrow
-  char sp[12];
-  if (hasPosition()) snprintf(sp, sizeof(sp), "%d mph", (int)roundf(mySpeed * 2.23694f));
-  else snprintf(sp, sizeof(sp), "-- mph");
-  rnd->fillRoundRect(c - 34, c + 22, 68, 22, 6, C_WHITE);
-  rnd->drawRoundRect(c - 34, c + 22, 68, 22, 6, C_BLUE);
-  rndCenterText(sp, c + 26, 2, C_INK);
-  if (!haveFix) {
-    const char *g = gps.passedChecksum() > 0 ? "GPS no fix" : "GPS none";
-    rnd->fillRect(c - 32, c + 48, 64, 10, C_WHITE);
-    rndCenterText(g, c + 49, 1, C_RED);
-  }
-  drawStatusWords(c + 64);
+  drawSpeedAt(60, 46);
+  drawSignalAt(180, 48);
   drawRoundFrame();
   rnd->flush();
 }
 
 static void drawRound() {
   if (!roundOk) return;
+  themeTick();
   if (routeActive || turnText[0]) drawRoundNav(); else drawRoundGauge();
 }
 

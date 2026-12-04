@@ -1,5 +1,7 @@
 Field Twin changelog
 
+2026-12-04, v2026.12.04. The Field Twin Companion round screen keeps its middle clear for the map: small compass letters on the rim, a small speed readout and a signal icon in the corners, and no status words. It turns dark after sunset and light after sunrise from the clock and your position, the way a car dashboard does. The phone now sends its compass and clock to the companion.
+
 2026-12-03, v2026.12.03. The Field Twin Companion shows directions on its round screen now: distance and the next turn across the top, a heading up map with the route in the middle, speed and miles to go below. The small screen and the board light flash a color for a new turn, notices, arrival, going off route and Field Chat. The round screen moved to the left header pins and the accelerometer to GPIO18 and GPIO19.
 
 2026-12-02, v2026.12.02. The Field Twin Companion drives a round screen as a gauge beside its main screen, with a heading up compass, speed, a pointer to the next turn and a road roughness arc. It reads the LIS3DH accelerometer board, and its GPS works with the two data wires in either order.

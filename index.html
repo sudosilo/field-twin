@@ -7491,6 +7491,8 @@ setInterval(() => {
     last = h; sentAt = now;
     ftcSend('C|' + Math.round(h));
   };
+  // the clock, so the companion knows when the sun sets even before its own GPS has a fix
+  setInterval(() => { if (ftcState === 'linked') ftcSend('Z|' + Math.floor(Date.now() / 1000)); }, 30000);
   window.addEventListener('deviceorientationabsolute', e => onOri(e, true));
   window.addEventListener('deviceorientation', e => onOri(e, false));
 })();
