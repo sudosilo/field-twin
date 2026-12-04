@@ -35,7 +35,7 @@
     </esp-web-install-button>
   </div>
   <div class="box">
-    <p>On a phone, plug the board into the phone with a USB C cable, press the button below, and pick the board from the list.</p>
+    <p>On a phone, turn FT Companion off in Field Twin and swipe Field Twin closed first. Then plug the board into the phone with a USB C cable, press the button below, and pick the board from the list.</p>
     <button class="btn" id="phoneInstall">Install from this phone</button>
     <div id="phoneStatus">Ready.</div>
     <div id="bar"><div id="barFill"></div></div>
@@ -87,7 +87,8 @@ btn.addEventListener('click', async () => {
     say('Installed. The round screen shows FT Companion and the board appears in Bluetooth as FT Companion.');
   } catch (e) {
     const m = String(e && e.message || e);
-    if (/No device selected|NotFoundError/i.test(m)) say('No board picked. Unplug the board, hold BOOT, plug it in, let go of BOOT, and press the button again.');
+    if (/claimInterface|Unable to claim/i.test(m)) say('Field Twin is holding the board over the cable. Turn FT Companion off in Field Twin, swipe Field Twin closed, then press the button again.');
+    else if (/No device selected|NotFoundError/i.test(m)) say('No board picked. Unplug the board, hold BOOT, plug it in, let go of BOOT, and press the button again.');
     else say('Install stopped: ' + m + '. Unplug the board, hold BOOT, plug it in, let go of BOOT, and press the button again.');
   } finally {
     try { if (transport) await transport.disconnect(); } catch (e) {}
