@@ -46,6 +46,8 @@ object FieldTwinCompanion {
   private var busy = false
   private var wanted = false
   private var scanning = false
+  private var writeSerial = 0
+  private var missed = 0
   @Volatile var state = "off"
 
   private fun toPage(kind: String, text: String) {
@@ -191,7 +193,7 @@ object FieldTwinCompanion {
 
     override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) { main.post { nextDescriptor(g) } }
 
-    override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { main.post { busy = false; pump() } }
+    override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) { main.post { busy = false; missed = 0; pump() } }
 
     @Deprecated("Deprecated in Java")
     override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
@@ -219,6 +221,16 @@ object FieldTwinCompanion {
     if (busy || state != "linked") return
     val next = queue.removeFirstOrNull() ?: return
     busy = true
+    // If the board never confirms a write, the link would sit stuck and look dropped. After a few seconds with no
+    // answer, move on to the next command; after several misses in a row, drop the link and find the board again.
+    val mine = ++writeSerial
+    main.postDelayed({
+      if (busy && writeSerial == mine) {
+        busy = false
+        missed++
+        if (missed >= 4) { missed = 0; try { gatt?.disconnect() } catch (e: Exception) {} } else pump()
+      }
+    }, 3000)
     ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
     @Suppress("DEPRECATION")
     ch.value = next

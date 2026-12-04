@@ -24,7 +24,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1.5"
+#define FTC_VERSION "v1.6"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -651,26 +651,59 @@ static void drawMapRound(int cx, int cy, float aheadPx) {
   }
 }
 
-// Small corner readouts along the rim, so the middle stays clear for the map.
-// Speed: a small number with mph under it.
-static void drawSpeedAt(int cx, int cy) {
-  char sp[8];
-  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mySpeed * 2.23694f));
-  else snprintf(sp, sizeof(sp), "--");
-  int w = strlen(sp) * 12;
-  rnd->fillRoundRect(cx - w / 2 - 4, cy - 3, w + 8, 28, 4, T_BG);
-  rndTextAt(sp, cx, cy, 2, T_INK);
-  rndTextAt("mph", cx, cy + 17, 1, T_DIM);
-}
-// Signal: bars in blue when the phone is linked, grey when not, and a dot that is green with a GPS fix, red without.
-static void drawSignalAt(int cx, int cy) {
-  bool linked = bleLinked || usbLinked();
-  rnd->fillRoundRect(cx - 14, cy - 3, 28, 18, 4, T_BG);
-  for (int i = 0; i < 3; i++) {
-    int h = 4 + i * 4;
-    rnd->fillRect(cx - 10 + i * 5, cy + 12 - h, 3, h, linked ? T_BLUE : T_DIM);
+// Readouts that follow the rim, so the middle stays clear for the map. Angles are in degrees on the screen: right is
+// zero, bottom is ninety, left is one eighty, top is two seventy.
+// Writes text along a circle, each letter upright, centered on the given angle. On the top half it reads left to
+// right going clockwise; on the bottom half it runs the other way so it still reads left to right.
+static void rndArcText(const char *t, float angDeg, int radius, int size, uint16_t col) {
+  const int c = RW / 2;
+  int n = strlen(t);
+  float a0 = angDeg * 0.017453292519943295f;
+  bool bottom = sinf(a0) > 0;
+  float step = (6.0f * size) / radius * (bottom ? -1 : 1);
+  float start = a0 - step * (n - 1) / 2.0f;
+  rnd->setTextSize(size); rnd->setTextColor(col);
+  for (int i = 0; i < n; i++) {
+    float a = start + step * i;
+    int x = c + (int)(cosf(a) * radius) - 3 * size, y = c + (int)(sinf(a) * radius) - 4 * size;
+    rnd->setCursor(x, y); rnd->print(t[i]);
   }
-  rnd->fillCircle(cx + 9, cy + 8, 3, haveFix ? C_GREEN : C_RED);
+}
+// A curved panel along the rim, the same shape as the edge, so readouts sit in it cleanly.
+static void rimPanel(float angDeg, float spanDeg, int inner) {
+  rnd->fillArc(RW / 2, RW / 2, 115, inner, angDeg - spanDeg / 2, angDeg + spanDeg / 2, T_BG);
+}
+// Speed: a thin blue bar along the rim that grows with speed, with the number and mph inside the curve.
+static void drawSpeedAt(float angDeg) {
+  bool bottom = sinf(angDeg * 0.017453292519943295f) > 0;
+  rimPanel(angDeg, 56, 70);
+  float mph = hasPosition() ? mySpeed * 2.23694f : 0;
+  float frac = constrain(mph / 80.0f, 0.0f, 1.0f);
+  rnd->fillArc(RW / 2, RW / 2, 112, 109, angDeg - 26, angDeg + 26, T_MINOR);
+  if (frac > 0.01f) {
+    if (!bottom) rnd->fillArc(RW / 2, RW / 2, 112, 109, angDeg - 26, angDeg - 26 + 52 * frac, T_BLUE);
+    else rnd->fillArc(RW / 2, RW / 2, 112, 109, angDeg + 26 - 52 * frac, angDeg + 26, T_BLUE);
+  }
+  char sp[8];
+  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mph)); else snprintf(sp, sizeof(sp), "--");
+  // the number and mph sit level inside the curved panel
+  float a = angDeg * 0.017453292519943295f;
+  int x = RW / 2 + (int)(cosf(a) * 88), y = RW / 2 + (int)(sinf(a) * 88);
+  rndTextAt(sp, x, y - 10, 2, T_INK);
+  rndTextAt("mph", x, y + 8, 1, T_DIM);
+}
+// Signal: three curved bars along the rim, blue when the phone is linked and grey when not, with a dot under them that
+// is green with a GPS fix and red without.
+static void drawSignalAt(float angDeg) {
+  bool linked = bleLinked || usbLinked();
+  rimPanel(angDeg, 40, 78);
+  for (int i = 0; i < 3; i++) {
+    int ro = 112 - i * 7;
+    float half = 15 - i * 4;
+    rnd->fillArc(RW / 2, RW / 2, ro, ro - 4, angDeg - half, angDeg + half, linked ? T_BLUE : T_DIM);
+  }
+  float a = angDeg * 0.017453292519943295f;
+  rnd->fillCircle(RW / 2 + (int)(cosf(a) * 85), RW / 2 + (int)(sinf(a) * 85), 3, haveFix ? C_GREEN : C_RED);
 }
 
 static void drawRoundFrame() {
@@ -709,12 +742,12 @@ static void drawRoundNav() {
   static const int widths[2] = { 168, 186 };
   rndWrapCentered(t[0] ? t : "Getting a route", 44, 1, T_INK, widths, 2);
 
-  drawSpeedAt(58, 168);
-  drawSignalAt(182, 166);
+  drawSpeedAt(135);
+  drawSignalAt(45);
   if (dl >= 0) {
     distText(dl, a, sizeof(a)); snprintf(b, sizeof(b), "%s left", a);
-    rnd->fillRect(c - (int)strlen(b) * 3 - 3, 202, strlen(b) * 6 + 6, 11, T_BG);
-    rndTextAt(b, c, 204, 1, T_DIM);
+    rimPanel(90, 40, 98);
+    rndArcText(b, 90, 106, 1, T_DIM);
   }
   drawRoundFrame();
   rnd->flush();
@@ -733,6 +766,8 @@ static void drawRoundGauge() {
     int r0 = (d % 90 == 0) ? 106 : 110;
     rnd->drawLine(c + (int)(cosf(a) * r0), c + (int)(sinf(a) * r0), c + (int)(cosf(a) * 114), c + (int)(sinf(a) * 114), T_DIM);
   }
+  drawSpeedAt(225);
+  drawSignalAt(315);
   static const char *card[4] = { "N", "E", "S", "W" };
   for (int i = 0; i < 4; i++) {
     float a = (i * 90 - head - 90) * 0.017453292519943295f;
@@ -741,8 +776,6 @@ static void drawRoundGauge() {
     rnd->setTextSize(1); rnd->setTextColor(i == 0 ? C_RED : T_INK);
     rnd->setCursor(x - 2, y - 3); rnd->print(card[i]);
   }
-  drawSpeedAt(60, 46);
-  drawSignalAt(180, 48);
   drawRoundFrame();
   rnd->flush();
 }
