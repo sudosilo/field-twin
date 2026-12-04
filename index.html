@@ -7470,6 +7470,30 @@ setInterval(() => {
   const me = mySpot();
   if (me) ftcSend('H|' + me.lat.toFixed(6) + '|' + me.lon.toFixed(6));
 }, 5000);
+// The phone's compass tells the companion which way is north while the truck is parked or the board has no GPS.
+// Mounted upright, the heading is the way the back of the phone faces; lying flat, it is the way the top edge points.
+(function () {
+  let last = -999, sentAt = 0, abs = false;
+  const D = Math.PI / 180;
+  const onOri = (e, isAbs) => {
+    if (ftcState !== 'linked') return;
+    if (e.alpha === null || e.alpha === undefined || e.beta === null) return;
+    if (isAbs) abs = true; else if (abs || e.absolute !== true) return;
+    const a = e.alpha * D, b = e.beta * D, g = e.gamma * D;
+    const E = -(Math.cos(g) * Math.sin(a) * Math.sin(b) + Math.cos(a) * Math.sin(g));
+    const N = -(Math.sin(a) * Math.sin(g) - Math.cos(a) * Math.cos(g) * Math.sin(b));
+    const U = -Math.cos(b) * Math.cos(g);
+    let h = Math.abs(U) < 0.8 ? Math.atan2(E, N) / D : 360 - e.alpha;
+    h = ((h % 360) + 360) % 360;
+    const now = Date.now();
+    const diff = Math.abs(((h - last + 540) % 360) - 180);
+    if (now - sentAt < 700 || (diff < 3 && now - sentAt < 4000)) return;
+    last = h; sentAt = now;
+    ftcSend('C|' + Math.round(h));
+  };
+  window.addEventListener('deviceorientationabsolute', e => onOri(e, true));
+  window.addEventListener('deviceorientation', e => onOri(e, false));
+})();
 setTimeout(() => {
   setToggle('companionBtn', ftcOn);
   ftcText();

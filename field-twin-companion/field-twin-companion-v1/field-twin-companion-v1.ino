@@ -24,7 +24,7 @@
 #include <BLE2902.h>
 #include <math.h>
 
-#define FTC_VERSION "v1.2"
+#define FTC_VERSION "v1.3"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -262,6 +262,8 @@ static void bleStart() {
 // WP|lat,lon;...     add points to the current street
 // N|text             show a short notice
 // F                  Field Chat message: rainbow flash for a moment
+float phoneHeading = 0;
+unsigned long phoneHeadingAt = 0;
 static void handleCommand(char *c) {
   if (c[0] == 'R' && c[1] == '0') { routeN = 0; stepN = 0; stepNext = 1; routeActive = false; arrived = false; turnText[0] = 0; return; }
   if (c[0] == 'R' && c[1] == 'P' && c[2] == '|') {
@@ -310,6 +312,7 @@ static void handleCommand(char *c) {
   if (c[0] == 'B' && c[1] == '|') { brightness = constrain(atoi(c + 2), 10, 255); return; }
   if (c[0] == 'N' && c[1] == '|') { showNotice(c + 2, 5000); return; }
   if (c[0] == 'F') { strobeUntil = millis() + 1500; return; }
+  if (c[0] == 'C' && c[1] == '|') { phoneHeading = atof(c + 2); phoneHeadingAt = millis(); return; }
 }
 
 // ---------- USB link ----------
@@ -552,7 +555,9 @@ static void drawMapRound(int cx, int cy, float aheadPx) {
   if (hasPosition()) { cLat = posLat(); cLon = posLon(); }
   else if (routeN) { cLat = routeLat[0]; cLon = routeLon[0]; }
   else { rndCenterText("waiting for GPS", cy - 4, 1, C_GREY); return; }
-  if (mySpeed > 1.5f) mapHeading = myCourse;
+  // Driving, the GPS course is the heading. Parked or without a GPS fix, the phone's compass says where north is.
+  if (haveFix && mySpeed > 1.5f) mapHeading = myCourse;
+  else if (phoneHeadingAt && millis() - phoneHeadingAt < 6000) mapHeading = phoneHeading;
   float radius = 400;
   if (routeActive && stepN && stepNext < stepN) {
     float d = metersBetween(cLat, cLon, steps[stepNext].lat, steps[stepNext].lon);
