@@ -14,6 +14,11 @@
   p { line-height: 1.5; margin: 0 0 12px; }
   esp-web-install-button button { font: inherit; font-weight: 800; font-size: 18px; color: #ffffff; background: var(--blue); border: 3px solid var(--ink); border-radius: 8px; padding: 14px 22px; box-shadow: 3px 3px 0 var(--ink); cursor: pointer; }
   .note { color: var(--dim); font-size: 14px; }
+  .btn { font: inherit; font-weight: 800; font-size: 18px; color: #ffffff; background: var(--blue); border: 3px solid var(--ink); border-radius: 8px; padding: 14px 22px; box-shadow: 3px 3px 0 var(--ink); cursor: pointer; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  #phoneStatus { height: 66px; overflow: hidden; margin: 14px 0 0; font-size: 15px; line-height: 1.4; }
+  #bar { height: 14px; border: 2px solid var(--ink); border-radius: 7px; background: #ffffff; overflow: hidden; }
+  #barFill { height: 100%; width: 0; background: var(--blue); transition: width .2s; }
 </style>
 <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
 </head>
@@ -29,8 +34,66 @@
       <span slot="not-allowed">This page needs a secure connection to reach the board.</span>
     </esp-web-install-button>
   </div>
+  <div class="box">
+    <p>On a phone, plug the board into the phone with a USB C cable, press the button below, and pick the board from the list.</p>
+    <button class="btn" id="phoneInstall">Install from this phone</button>
+    <div id="phoneStatus">Ready.</div>
+    <div id="bar"><div id="barFill"></div></div>
+  </div>
   <p class="note">If the board does not show up or the install stops, unplug it, hold the BOOT button, plug it back in, let go of BOOT, and press install again.</p>
   <p class="note">When it finishes, the screen shows FT Companion and the board appears in Bluetooth as FT Companion.</p>
 </main>
+<script type="module">
+// Phones have no serial port support for USB, so this path talks to the board over WebUSB instead, through a small
+// serial adapter, and flashes it with Espressif's own flasher library.
+const btn = document.getElementById('phoneInstall');
+const status = document.getElementById('phoneStatus');
+const fill = document.getElementById('barFill');
+const say = (t) => { status.textContent = t; };
+btn.addEventListener('click', async () => {
+  if (!navigator.usb) { say('This browser has no USB access. Open this page in Chrome on the phone.'); return; }
+  btn.disabled = true;
+  fill.style.width = '0';
+  let transport = null;
+  try {
+    const [{ ESPLoader, Transport }, { serial }] = await Promise.all([
+      import('https://cdn.jsdelivr.net/npm/esptool-js@0.7.1/+esm'),
+      import('https://cdn.jsdelivr.net/npm/web-serial-polyfill@1.0.15/+esm'),
+    ]);
+    say('Pick the board in the list that opens.');
+    const port = await serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+    say('Downloading the firmware.');
+    const res = await fetch('firmware/field-twin-companion-v1.bin', { cache: 'no-store' });
+    if (!res.ok) throw new Error('firmware download failed');
+    const data = new Uint8Array(await res.arrayBuffer());
+    say('Connecting to the board.');
+    transport = new Transport(port, false);
+    const terminal = { clean() {}, writeLine(t) { if (t) say(t); }, write() {} };
+    const loader = new ESPLoader({ transport, baudrate: 115200, romBaudrate: 115200, terminal });
+    const chip = await loader.main();
+    say('Connected to ' + chip + '. Writing the firmware.');
+    await loader.writeFlash({
+      fileArray: [{ data, address: 0 }],
+      flashMode: 'keep', flashFreq: 'keep', flashSize: 'keep',
+      eraseAll: false, compress: true,
+      reportProgress: (i, written, total) => {
+        fill.style.width = Math.round(written / total * 100) + '%';
+        say('Writing the firmware. ' + Math.round(written / total * 100) + ' percent.');
+      },
+    });
+    say('Done. Restarting the board.');
+    fill.style.width = '100%';
+    await loader.after();
+    say('Installed. The round screen shows FT Companion and the board appears in Bluetooth as FT Companion.');
+  } catch (e) {
+    const m = String(e && e.message || e);
+    if (/No device selected|NotFoundError/i.test(m)) say('No board picked. Unplug the board, hold BOOT, plug it in, let go of BOOT, and press the button again.');
+    else say('Install stopped: ' + m + '. Unplug the board, hold BOOT, plug it in, let go of BOOT, and press the button again.');
+  } finally {
+    try { if (transport) await transport.disconnect(); } catch (e) {}
+    btn.disabled = false;
+  }
+});
+</script>
 </body>
 </html>
