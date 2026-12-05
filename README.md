@@ -8,6 +8,6 @@ Live at field-twin-teal.vercel.app.
 
 This app is checked every morning by Control Troll.
 
-Latest change. 2026-11-27, v2026.11.27. Added a ticket clock that logs time on site on the ticket and syncs it. Added a work clock, so every locker visit logs itself with no ticket needed.
+Latest change. 2026-12-04, v2026.12.04. The Field Twin Companion round screen keeps its middle clear for the map: small compass letters on the rim, a small speed readout and a signal icon in the corners, and no status words. It turns dark after sunset and light after sunrise from the clock and your position, the way a car dashboard does. The phone now sends its compass and clock to the companion.
 
 Full history is in CHANGELOG.md.
