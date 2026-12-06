@@ -7,11 +7,16 @@ on:
     paths: ['supabase/**', '.github/workflows/field-twin-db-v1.yml']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   apply:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Apply database changes
         env:
           TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}

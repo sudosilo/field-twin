@@ -15,6 +15,9 @@ concurrency:
   group: hubview-worker
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   work:
     runs-on: ubuntu-latest
@@ -43,6 +46,7 @@ jobs:
         if: steps.look.outputs.n != '0'
         uses: actions/checkout@v4
         with:
+          persist-credentials: false
           repository: sudosilo/2026-11-22-orange-hubview
           sparse-checkout: 2026-11-22-orange-hubview-backend
           path: hubview

@@ -7,11 +7,16 @@ on:
     paths: ['supabase/hubview-v1.sql', '.github/workflows/hubview-db-v1.yml']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   apply:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Apply Hub View tables
         env:
           TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}

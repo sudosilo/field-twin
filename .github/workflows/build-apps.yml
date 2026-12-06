@@ -15,8 +15,7 @@ on:
       - "src-tauri/**"
       - ".github/workflows/build-apps.yml"
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: build-apps
@@ -24,10 +23,14 @@ concurrency:
 
 jobs:
   android:
+    permissions:
+      contents: write
     if: github.event.inputs.probe != 'yes'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - id: v
         run: |
           echo "version=1.0.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
@@ -44,10 +47,10 @@ jobs:
             yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;27.0.12077973" > /dev/null
             echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
           fi
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
-      - uses: swatinem/rust-cache@v2
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "src-tauri -> target"
       - uses: actions/setup-node@v4
@@ -109,6 +112,8 @@ jobs:
             "field-twin-v${{ steps.v.outputs.version }}.apk"
 
   probe:
+    permissions:
+      contents: write
     if: github.event.inputs.probe == 'yes'
     runs-on: ubuntu-latest
     steps:

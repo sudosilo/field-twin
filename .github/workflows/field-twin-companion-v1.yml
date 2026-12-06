@@ -8,15 +8,18 @@ on:
       - '.github/workflows/field-twin-companion-v1.yml'
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   build:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: arduino/setup-arduino-cli@v2
+        with:
+          persist-credentials: true
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2
       - name: Install the ESP32 board support and libraries
         run: |
           arduino-cli config init
