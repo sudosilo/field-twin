@@ -1,6 +1,8 @@
 const express = require('express');
+const helmet = require('helmet');
 
 const app = express();
+app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false, crossOriginOpenerPolicy: false, crossOriginResourcePolicy: { policy: 'cross-origin' }, xFrameOptions: false }));
 const PORT = process.env.PORT || 3000;
 const HOST = '0.0.0.0';
 const NDOT_KEY = process.env.NDOT_KEY || '';
