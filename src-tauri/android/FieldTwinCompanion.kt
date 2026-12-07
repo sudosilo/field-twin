@@ -27,12 +27,13 @@ import org.json.JSONObject
 import java.util.UUID
 
 // Bluetooth link to the Field Twin Companion dashboard screen. Finds the board named FT Companion, keeps the link,
-// sends it route and turn commands one at a time, and hands its GPS and road readings to the page.
+// sends it route and turn commands one at a time, and hands its GPS, road and car readings to the page.
 object FieldTwinCompanion {
   val SERVICE: UUID = UUID.fromString("b2f0a001-6c1e-4f2a-9d4b-667477000001")
   val NAV: UUID = UUID.fromString("b2f0a001-6c1e-4f2a-9d4b-667477000002")
   val POS: UUID = UUID.fromString("b2f0a001-6c1e-4f2a-9d4b-667477000003")
   val ROAD: UUID = UUID.fromString("b2f0a001-6c1e-4f2a-9d4b-667477000004")
+  val CAR: UUID = UUID.fromString("b2f0a001-6c1e-4f2a-9d4b-667477000005")
   val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
   const val PERM_CODE = 4419
 
@@ -73,7 +74,7 @@ object FieldTwinCompanion {
   }
   fun fromUsb(line: String) {
     if (line.startsWith("FT Companion")) return
-    toPage(if (line.startsWith("Q|")) "road" else "pos", line)
+    toPage(if (line.startsWith("Q|")) "road" else if (line.startsWith("V|")) "car" else "pos", line)
   }
 
   fun start(activity: Activity) {
@@ -171,7 +172,7 @@ object FieldTwinCompanion {
         val svc = g.getService(SERVICE)
         if (svc == null) { announce("wrong device"); g.disconnect(); return@post }
         nav = svc.getCharacteristic(NAV)
-        for (u in listOf(POS, ROAD)) {
+        for (u in listOf(POS, ROAD, CAR)) {
           val ch = svc.getCharacteristic(u) ?: continue
           g.setCharacteristicNotification(ch, true)
           val d = ch.getDescriptor(CCCD) ?: continue
@@ -199,7 +200,7 @@ object FieldTwinCompanion {
     override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
       @Suppress("DEPRECATION")
       val v = c.value ?: return
-      toPage(if (c.uuid == ROAD) "road" else "pos", String(v, Charsets.UTF_8))
+      toPage(if (c.uuid == ROAD) "road" else if (c.uuid == CAR) "car" else "pos", String(v, Charsets.UTF_8))
     }
   }
 

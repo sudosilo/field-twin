@@ -3,17 +3,20 @@
 // It pairs with the Field Twin phone app over Bluetooth Low Energy as "FT Companion". The round screen shows the
 // directions: distance to the next turn, the turn, a heading up map with the route, speed and miles to go. The board's
 // own small screen works as a signal light: it flashes a color, along with the board's RGB LED, when a new turn comes
-// up, when a notice arrives, on arrival, when off route, and for Field Chat. The board reads its own GPS so the phone can
-// leave its GPS off, and measures road roughness with an accelerometer. Everything is controlled from the phone.
+// up, when a notice arrives, on arrival, when off route, and for Field Chat. It reads the car through the OBD port over
+// CAN bus (speed, engine speed, coolant, fuel, distance and odometer where the car offers them) and counts the miles
+// driven from the car's own speed, and measures road roughness with an accelerometer. Position comes from the phone.
+// Everything is controlled from the phone.
 //
 // Wiring:
 //   Round GC9A01 screen soldered on the left header: RST to GPIO4, CS to GPIO3, DC to GPIO2, SDA to GPIO1,
 //     SCL to GPIO0, VCC to 3V3, GND to GND. The board copies its screen clock and data onto GPIO0 and GPIO1, so both
 //     screens share one SPI controller.
-//   GPS (any NMEA GPS): its two data wires go to RXD and TXD (GPIO17 and GPIO16) in either order, VCC to 5V, GND to GND.
-//     The board finds the GPS speed by itself (9600, 38400 or 115200) and swaps the two pins itself if they are crossed.
-//   LIS3DH accelerometer board (WCMCU-LIS3DH): SDA to GPIO18, SCL to GPIO19, VCC to 3V3, CS to 3V3, SDO to GND,
-//     GND to GND. A LIS3DSH or an MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
+//   CAN transceiver board (WCMCU-230): CTX to GPIO19, CRX to GPIO20, 3V3 to GPIO18 (held high as its power), GND to GND.
+//     Its CANH goes to the OBD plug's CAN high wire (blue), CANL to CAN low (yellow), and the plug's ground (black) to GND.
+//   LIS3DH accelerometer board (WCMCU-LIS3DH): SDA to GPIO23, SCL to RXD (GPIO17), VCC to TXD (GPIO16, held high as its
+//     power), GND to GND. A LIS3DSH or an MPU6050 (GY-521) on the same two pins works too; the board finds whichever is there.
+//   The old GPS wiring on RXD and TXD is replaced by the accelerometer; USE_GPS turns the GPS code back on if it returns.
 
 #include <Arduino_GFX_Library.h>
 #include <TinyGPSPlus.h>
@@ -23,8 +26,10 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <math.h>
+#include "driver/twai.h"
+#include "driver/gpio.h"
 
-#define FTC_VERSION "v1.6"
+#define FTC_VERSION "v1.7"
 
 // Board pins, from the Waveshare ESP32-C6-LCD-1.47 schematic
 #define PIN_LCD_MOSI 6
@@ -35,11 +40,16 @@
 #define PIN_LCD_BL 22
 
 // Add-on pins
+#define USE_GPS 0
 #define PIN_GPS_RX 17
 #define PIN_GPS_TX 16
 #define GPS_BAUD 9600
-#define PIN_I2C_SDA 18
-#define PIN_I2C_SCL 19
+#define PIN_I2C_SDA 23
+#define PIN_I2C_SCL 17
+#define PIN_IMU_PWR 16
+#define PIN_CAN_TX 19
+#define PIN_CAN_RX 20
+#define PIN_CAN_PWR 18
 #define PIN_RGB 8
 #define MPU_ADDR 0x68
 #define LIS_ADDR_A 0x1D
@@ -61,6 +71,7 @@
 #define UUID_NAV "b2f0a001-6c1e-4f2a-9d4b-667477000002"
 #define UUID_POS "b2f0a001-6c1e-4f2a-9d4b-667477000003"
 #define UUID_ROAD "b2f0a001-6c1e-4f2a-9d4b-667477000004"
+#define UUID_CAR "b2f0a001-6c1e-4f2a-9d4b-667477000005"
 
 // Colors, light theme with Field Twin blue
 #define C_WHITE 0xFFFF
@@ -146,7 +157,7 @@ bool bleLinked = false;
 unsigned long usbSeenAt = 0;  // last command that came in over the USB cable
 static bool usbLinked() { return usbSeenAt && millis() - usbSeenAt < 8000; }
 BLEServer *server = nullptr;
-BLECharacteristic *chPos = nullptr, *chRoad = nullptr;
+BLECharacteristic *chPos = nullptr, *chRoad = nullptr, *chCar = nullptr;
 QueueHandle_t cmdQueue;
 #define CMD_LEN 240
 
@@ -231,6 +242,8 @@ static void bleStart() {
   chPos->addDescriptor(new BLE2902());
   chRoad = svc->createCharacteristic(UUID_ROAD, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
   chRoad->addDescriptor(new BLE2902());
+  chCar = svc->createCharacteristic(UUID_CAR, BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+  chCar->addDescriptor(new BLE2902());
   svc->start();
   // An advert packet holds very little. The name goes in the advert, so every phone lists it as FT Companion, and
   // the service ID goes in the scan response. Both together do not fit in one packet.
@@ -368,6 +381,120 @@ static void followRoute() {
   }
 }
 
+// ---------- car, OBD over CAN bus ----------
+// The board asks the car for standard OBD readings on the CAN bus, one request at a time, and listens for the
+// engine computer's answers. It tries 500 kbit first, then 250 kbit, until the car answers. Speed is asked for every
+// other request, and the miles driven are added up from it. Readings the car does not offer are skipped.
+bool canOk = false;
+uint32_t canRate = 500000;
+unsigned long canStartAt = 0, canHeardAt = 0, canAskAt = 0, carSentAt = 0;
+uint32_t pidMask[8];
+bool pidMaskGot[8];
+float carKmh = -1; int carRpm = -1; int carCoolant = -999; float carFuel = -1; long carClearKm = -1; double carOdoKm = -1;
+unsigned long carSpeedAt = 0;
+double carTripM = 0;
+int canAskIdx = 0;
+static bool carFresh() { return carSpeedAt && millis() - carSpeedAt < 3000; }
+// Speed in meters a second: the car's own when it is talking, otherwise the GPS.
+static float speedNow() { return carFresh() ? carKmh / 3.6f : mySpeed; }
+static bool pidOk(uint8_t pid) {
+  if (pid == 0x0D) return true;
+  int i = (pid - 1) / 32;
+  if (i < 0 || i > 7) return false;
+  if (!pidMaskGot[i]) return false;
+  return (pidMask[i] >> (31 - ((pid - 1) % 32))) & 1;
+}
+static void canStart(uint32_t rate) {
+  if (canOk) { twai_stop(); twai_driver_uninstall(); canOk = false; }
+  canRate = rate;
+  twai_general_config_t g = TWAI_GENERAL_CONFIG_DEFAULT((gpio_num_t)PIN_CAN_TX, (gpio_num_t)PIN_CAN_RX, TWAI_MODE_NORMAL);
+  g.rx_queue_len = 32;
+  g.tx_queue_len = 4;
+  g.alerts_enabled = TWAI_ALERT_BUS_OFF | TWAI_ALERT_BUS_RECOVERED;
+  twai_timing_config_t t500 = TWAI_TIMING_CONFIG_500KBITS();
+  twai_timing_config_t t250 = TWAI_TIMING_CONFIG_250KBITS();
+  twai_filter_config_t f = TWAI_FILTER_CONFIG_ACCEPT_ALL();
+  if (twai_driver_install(&g, rate == 250000 ? &t250 : &t500, &f) == ESP_OK) {
+    if (twai_start() == ESP_OK) canOk = true; else twai_driver_uninstall();
+  }
+  canStartAt = millis();
+}
+static void canAsk(uint8_t pid) {
+  twai_message_t m = {};
+  m.identifier = 0x7DF;
+  m.ss = 1;
+  m.data_length_code = 8;
+  uint8_t d[8] = { 0x02, 0x01, pid, 0x55, 0x55, 0x55, 0x55, 0x55 };
+  memcpy(m.data, d, 8);
+  twai_transmit(&m, 0);
+}
+static void carAnswer(const twai_message_t &m) {
+  if (m.extd || m.identifier < 0x7E8 || m.identifier > 0x7EF || m.data_length_code < 4) return;
+  if (m.data[1] != 0x41) return;
+  canHeardAt = millis();
+  uint8_t pid = m.data[2];
+  const uint8_t *v = m.data + 3;
+  if (pid % 0x20 == 0 && pid <= 0xE0 && m.data_length_code >= 7) {
+    int i = pid / 0x20;
+    pidMask[i] = ((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) | ((uint32_t)v[2] << 8) | v[3];
+    pidMaskGot[i] = true;
+    return;
+  }
+  switch (pid) {
+    case 0x0D: {
+      float kmh = v[0];
+      unsigned long now = millis();
+      if (carSpeedAt && now - carSpeedAt < 2000 && carKmh >= 0) carTripM += (carKmh + kmh) / 2.0f / 3.6f * (now - carSpeedAt) / 1000.0;
+      carKmh = kmh; carSpeedAt = now;
+      break;
+    }
+    case 0x0C: carRpm = ((v[0] << 8) | v[1]) / 4; break;
+    case 0x05: carCoolant = (int)v[0] - 40; break;
+    case 0x2F: carFuel = v[0] * 100.0f / 255.0f; break;
+    case 0x31: carClearKm = (v[0] << 8) | v[1]; break;
+    case 0xA6: carOdoKm = (((uint32_t)v[0] << 24) | ((uint32_t)v[1] << 16) | ((uint32_t)v[2] << 8) | v[3]) / 10.0; break;
+  }
+}
+static void canTick() {
+  if (!canOk) { if (millis() - canStartAt > 5000) canStart(canRate); return; }
+  uint32_t alerts = 0;
+  if (twai_read_alerts(&alerts, 0) == ESP_OK) {
+    if (alerts & TWAI_ALERT_BUS_OFF) twai_initiate_recovery();
+    if (alerts & TWAI_ALERT_BUS_RECOVERED) twai_start();
+  }
+  twai_message_t m;
+  while (twai_receive(&m, 0) == ESP_OK) carAnswer(m);
+  unsigned long now = millis();
+  bool talking = canHeardAt && now - canHeardAt < 5000;
+  // no answer yet at this speed: try the other bus speed
+  if (!talking && now - canStartAt > 4000 && (!canHeardAt || now - canHeardAt > 15000)) {
+    canStart(canRate == 500000 ? 250000 : 500000);
+    return;
+  }
+  // with the car quiet, ask slowly; with the car answering, ask about ten times a second
+  if (now - canAskAt < (talking ? 100UL : 1000UL)) return;
+  canAskAt = now;
+  for (int i = 0; i < 7; i++) if (!pidMaskGot[i] && (i == 0 || pidOk(i * 0x20))) { canAsk(i * 0x20); return; }
+  static const uint8_t others[5] = { 0x0C, 0x05, 0x2F, 0x31, 0xA6 };
+  canAskIdx = (canAskIdx + 1) % 10;
+  if (canAskIdx % 2 == 0) { canAsk(0x0D); return; }
+  for (int k = 0; k < 5; k++) {
+    uint8_t p = others[(canAskIdx / 2 + k) % 5];
+    if (pidOk(p)) { canAsk(p); return; }
+  }
+  canAsk(0x0D);
+}
+// Once a second, the car readings go to the phone:
+// V|km/h|rpm|coolant C|fuel percent|km since codes cleared|odometer km|miles counted since power on
+static void carSend() {
+  if (millis() - carSentAt < 1000) return;
+  carSentAt = millis();
+  if (!canHeardAt) return;
+  char m[120];
+  snprintf(m, sizeof(m), "V|%.0f|%d|%d|%.0f|%ld|%.1f|%.3f", carFresh() ? carKmh : -1.0f, carRpm, carCoolant, carFuel, carClearKm, carOdoKm, carTripM / 1609.344);
+  notify(chCar, m);
+}
+
 // ---------- accelerometer ----------
 static bool regWrite(uint8_t addr, uint8_t reg, uint8_t val) {
   Wire.beginTransmission(addr); Wire.write(reg); Wire.write(val);
@@ -462,9 +589,9 @@ static void imuTick() {
     roughNow = sqrtf(sqSum / sampleN) * 1000.0f;
     roughHist[roughIdx] = roughNow;
     roughIdx = (roughIdx + 1) % 60;
-    if (haveFix && mySpeed > 2.0f) {
+    if (hasPosition() && speedNow() > 2.0f) {
       char m[80];
-      snprintf(m, sizeof(m), "Q|%.6f|%.6f|%d|%d|%.1f", myLat, myLon, (int)roughNow, (int)(peak * 1000), mySpeed);
+      snprintf(m, sizeof(m), "Q|%.6f|%.6f|%d|%d|%.1f", posLat(), posLon(), (int)roughNow, (int)(peak * 1000), speedNow());
       notify(chRoad, m);
     }
     sqSum = 0; peak = 0; sampleN = 0; lastWindow = millis();
@@ -677,7 +804,8 @@ static void rimPanel(float angDeg, float spanDeg, int inner) {
 static void drawSpeedAt(float angDeg) {
   bool bottom = sinf(angDeg * 0.017453292519943295f) > 0;
   rimPanel(angDeg, 56, 70);
-  float mph = hasPosition() ? mySpeed * 2.23694f : 0;
+  bool known = carFresh() || hasPosition();
+  float mph = known ? speedNow() * 2.23694f : 0;
   float frac = constrain(mph / 80.0f, 0.0f, 1.0f);
   rnd->fillArc(RW / 2, RW / 2, 112, 109, angDeg - 26, angDeg + 26, T_MINOR);
   if (frac > 0.01f) {
@@ -685,7 +813,7 @@ static void drawSpeedAt(float angDeg) {
     else rnd->fillArc(RW / 2, RW / 2, 112, 109, angDeg + 26 - 52 * frac, angDeg + 26, T_BLUE);
   }
   char sp[8];
-  if (hasPosition()) snprintf(sp, sizeof(sp), "%d", (int)roundf(mph)); else snprintf(sp, sizeof(sp), "--");
+  if (known) snprintf(sp, sizeof(sp), "%d", (int)roundf(mph)); else snprintf(sp, sizeof(sp), "--");
   // the number and mph sit level inside the curved panel
   float a = angDeg * 0.017453292519943295f;
   int x = RW / 2 + (int)(cosf(a) * 88), y = RW / 2 + (int)(sinf(a) * 88);
@@ -703,7 +831,7 @@ static void drawSignalAt(float angDeg) {
     rnd->fillArc(RW / 2, RW / 2, ro, ro - 4, angDeg - half, angDeg + half, linked ? T_BLUE : T_DIM);
   }
   float a = angDeg * 0.017453292519943295f;
-  rnd->fillCircle(RW / 2 + (int)(cosf(a) * 85), RW / 2 + (int)(sinf(a) * 85), 3, haveFix ? C_GREEN : C_RED);
+  rnd->fillCircle(RW / 2 + (int)(cosf(a) * 85), RW / 2 + (int)(sinf(a) * 85), 3, (haveFix || carFresh()) ? C_GREEN : C_RED);
 }
 
 static void drawRoundFrame() {
@@ -768,6 +896,12 @@ static void drawRoundGauge() {
   }
   drawSpeedAt(225);
   drawSignalAt(315);
+  if (canHeardAt && millis() - canHeardAt < 10000) {
+    char b[32];
+    snprintf(b, sizeof(b), "car %.1f mi", carTripM / 1609.344);
+    rimPanel(90, 40, 98);
+    rndArcText(b, 90, 106, 1, T_DIM);
+  }
   static const char *card[4] = { "N", "E", "S", "W" };
   for (int i = 0; i < 4; i++) {
     float a = (i * 90 - head - 90) * 0.017453292519943295f;
@@ -841,10 +975,21 @@ void setup() {
   }
   flashLight(C_BLUE, 2);
   cmdQueue = xQueueCreate(128, CMD_LEN);
+  // The CAN transceiver and the accelerometer run off two pins held high, at full drive strength.
+  pinMode(PIN_CAN_PWR, OUTPUT);
+  gpio_set_drive_capability((gpio_num_t)PIN_CAN_PWR, GPIO_DRIVE_CAP_3);
+  digitalWrite(PIN_CAN_PWR, HIGH);
+  pinMode(PIN_IMU_PWR, OUTPUT);
+  gpio_set_drive_capability((gpio_num_t)PIN_IMU_PWR, GPIO_DRIVE_CAP_3);
+  digitalWrite(PIN_IMU_PWR, HIGH);
+  delay(30);
+#if USE_GPS
   GPSSerial.begin(GPS_BAUD, SERIAL_8N1, PIN_GPS_RX, PIN_GPS_TX);
+#endif
   imuStart();
+  canStart(500000);
   bleStart();
-  Serial.printf("FT Companion %s ready, imu %s, round screen %s, free memory %u\n", FTC_VERSION, imuOk ? "found" : "missing", roundOk ? "on" : "off", (unsigned)ESP.getFreeHeap());
+  Serial.printf("FT Companion %s ready, imu %s, can %s, round screen %s, free memory %u\n", FTC_VERSION, imuOk ? "found" : "missing", canOk ? "on" : "off", roundOk ? "on" : "off", (unsigned)ESP.getFreeHeap());
 }
 
 unsigned long lastDraw = 0;
@@ -852,7 +997,11 @@ void loop() {
   char c[CMD_LEN];
   while (xQueueReceive(cmdQueue, c, 0) == pdTRUE) handleCommand(c);
   usbTick();
+#if USE_GPS
   gpsTick();
+#endif
+  canTick();
+  carSend();
   imuTick();
   if (millis() - lastDraw > (strobeUntil > millis() ? 60UL : 200UL)) { drawRound(); lastDraw = millis(); }
   lightTick();

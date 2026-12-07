@@ -5051,7 +5051,7 @@ function showInfo() {
   html += '<div class="question">Field chat</div>';
   html += '<div>Field Chat is the chat shared by Field Twin and Delivery Twin, where it is called Driver Chat. It runs on this app\'s own database and never reaches Cat Command Chat. Join with an invite code from a member, and members make codes with the Invite code button. With Field Chat alerts on, a new message from someone else flashes the screen in rainbow colors for a moment, on the full map, the floating window and the companion screen alike.</div>';
   html += '<div class="question">FT Companion screen</div>';
-  html += '<div>FT Companion is a small dashboard screen board, a Waveshare ESP32 C6 with its own GPS and motion sensor. In the phone app, switch FT Companion on and the phone links to it by Bluetooth, or by USB cable through an OTG adapter. Once linked it draws the streets around you and the route with each turn, its GPS takes over following the route, it flashes for Field Chat, and its road roughness readings are saved with where they were measured. Its round screen shows the directions with a heading up map, and the small screen flashes a color when a new turn comes up or a notice arrives. The line under the switch says what the link is doing.</div>';
+  html += '<div>FT Companion is a small dashboard screen board, a Waveshare ESP32 C6 with a motion sensor and a CAN bus reader on the truck\'s OBD port. In the phone app, switch FT Companion on and the phone links to it by Bluetooth, or by USB cable through an OTG adapter. Once linked it draws the streets around you and the route with each turn, its GPS takes over following the route, it flashes for Field Chat, and its road roughness readings are saved with where they were measured. From the OBD port it reads the car\'s speed, engine speed, coolant, fuel and odometer where the car offers them, and counts the miles driven from the car\'s own speed; the line under the switch shows them along with the car miles for today. Its round screen shows the directions with a heading up map, and the small screen flashes a color when a new turn comes up or a notice arrives. The line under the switch says what the link is doing.</div>';
   html += '<div class="question">Receipts</div>';
   html += '<div>Fields the reader was unsure of are highlighted. The pin goes at your location or the receipt address, your choice. The entry is filed under the date printed on the receipt. Before saving, the app checks for a receipt you already saved with the same total plus the same printed date and time, or the same date and store, or with no date the same store nearby, and warns you. Spend lists any likely duplicates already saved.</div>';
   html += '<div class="question">Map</div>';
@@ -7327,14 +7327,28 @@ setTimeout(() => { setToggle('teamLockersBtn', ftTeamOn); if (ftTeamOn) ftTeamSy
 
 // FT Companion: the dashboard screen board. When linked, it gets the route and turns, its GPS takes over from the
 // phone's for following the route, and its road roughness readings are saved with where they were measured.
-let ftcOn = false, ftcState = 'off', ftcPos = null, ftcRoad = [];
-try { ftcOn = localStorage.getItem('ftcOn') === '1'; ftcRoad = JSON.parse(localStorage.getItem('ftcRoad') || '[]') || []; } catch (e) {}
+// Plugged into the truck's OBD port, it also reads the car over CAN bus, and the miles it counts from the car's own
+// speed are added up for each day.
+let ftcOn = false, ftcState = 'off', ftcPos = null, ftcRoad = [], ftcCar = null, ftcCanMiles = {}, ftcCanLast = null;
+try { ftcOn = localStorage.getItem('ftcOn') === '1'; ftcRoad = JSON.parse(localStorage.getItem('ftcRoad') || '[]') || []; ftcCanMiles = JSON.parse(localStorage.getItem('ftcCanMiles') || '{}') || {}; } catch (e) {}
+function ftcDayKey() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
 function ftcNative() { return window.FieldTwinNative && typeof window.FieldTwinNative.companionStart === 'function'; }
 function ftcText() {
   const el = document.getElementById('companionText');
   if (!el) return;
   const words = { off: 'Off.', asking: 'Waiting for Bluetooth permission.', searching: 'Looking for FT Companion.', connecting: 'Connecting.', linked: 'Linked.', lost: 'Link lost, looking again.', 'not found': 'Not found yet, still looking.', 'bluetooth off': 'Bluetooth is off on this phone.', 'no permission': 'Bluetooth permission was not allowed.', 'scan failed': 'Search failed, trying again.', 'wrong device': 'Found a device that is not FT Companion.' };
-  el.textContent = (words[ftcState] || ftcState) + (ftcPos && Date.now() - ftcPos.t < 5000 ? ' Using its GPS.' : '') + (ftcRoad.length ? ' Road readings saved: ' + ftcRoad.length + '.' : '');
+  let car = '';
+  if (ftcCar && Date.now() - ftcCar.t < 10000) {
+    car = ' Car: ' + (ftcCar.kmh >= 0 ? Math.round(ftcCar.kmh * 0.621371) + ' mph' : 'parked');
+    if (ftcCar.rpm >= 0) car += ', ' + ftcCar.rpm + ' rpm';
+    if (ftcCar.coolant > -100) car += ', coolant ' + Math.round(ftcCar.coolant * 9 / 5 + 32) + ' F';
+    if (ftcCar.fuel >= 0) car += ', fuel ' + Math.round(ftcCar.fuel) + ' percent';
+    if (ftcCar.odoKm >= 0) car += ', odometer ' + Math.round(ftcCar.odoKm * 0.621371).toLocaleString();
+    car += '.';
+  }
+  const canToday = ftcCanMiles[ftcDayKey()];
+  if (canToday) car += ' Car miles today: ' + canToday.toFixed(1) + '.';
+  el.textContent = (words[ftcState] || ftcState) + (ftcPos && Date.now() - ftcPos.t < 5000 ? ' Using its GPS.' : '') + car + (ftcRoad.length ? ' Road readings saved: ' + ftcRoad.length + '.' : '');
 }
 function ftcSet(on) {
   ftcOn = on;
@@ -7435,6 +7449,22 @@ window.ftCompanionIn = function (kind, text) {
   } else if (kind === 'pos' && f[0] === 'O' && navState && !navState.busy) {
     navState.busy = true;
     navDraw({ lat: +f[1], lon: +f[2] }).catch(() => {}).then(() => { navState && (navState.busy = false); });
+  } else if (kind === 'car' && f[0] === 'V') {
+    ftcCar = { kmh: +f[1], rpm: +f[2], coolant: +f[3], fuel: +f[4], clearKm: +f[5], odoKm: +f[6], tripMi: +f[7], t: Date.now() };
+    // The board counts miles from power on. Each reading adds what it grew since the last one; a smaller number
+    // means the board restarted, so the whole new count is added.
+    const trip = ftcCar.tripMi;
+    if (isFinite(trip) && trip >= 0) {
+      let add = ftcCanLast === null ? 0 : (trip >= ftcCanLast ? trip - ftcCanLast : trip);
+      if (add > 50) add = 0;
+      ftcCanLast = trip;
+      if (add > 0) {
+        const k = ftcDayKey();
+        ftcCanMiles[k] = (ftcCanMiles[k] || 0) + add;
+        try { localStorage.setItem('ftcCanMiles', JSON.stringify(ftcCanMiles)); } catch (e) {}
+      }
+    }
+    ftcText();
   } else if (kind === 'road' && f[0] === 'Q') {
     ftcRoad.push({ lat: +f[1], lon: +f[2], rms: +f[3], peak: +f[4], speed: +f[5], t: new Date().toISOString() });
     if (ftcRoad.length > 20000) ftcRoad = ftcRoad.slice(-20000);
