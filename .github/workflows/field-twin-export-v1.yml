@@ -1,0 +1,41 @@
+name: Field Twin export
+
+# Pulls Blue's Field Twin records (stops, work visits, tickets, places) out of the database for hours and mileage
+# support. The output is locked with the public key in keys/ before it is saved, so only the holder of the
+# matching private key can read it. Nothing is printed to the log.
+on:
+  workflow_dispatch:
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull and lock
+        env:
+          TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -e
+          q() {
+            jq -n --arg s "$1" '{query: $s}' > body.json
+            curl -s -X POST https://api.supabase.com/v1/projects/zasyjjoypkpvyqdueums/database/query \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data-binary @body.json > "$2"
+          }
+          mkdir out
+          q "select u.email, e.id, e.twin_id, e.ts, e.lat, e.lon, e.address_label, e.category, e.form_type, e.place_type, e.questions, e.answers, e.context, e.loc_src from public.entries e left join auth.users u on u.id = e.user_id order by e.ts" out/entries.json
+          q "select u.email, w.* from public.field_twin_work_visits w left join auth.users u on u.id = w.user_id order by w.arrived_at" out/work_visits.json
+          q "select u.email, t.* from public.field_twin_tickets t left join auth.users u on u.id = t.user_id order by t.opened_at" out/tickets.json
+          q "select * from public.field_twin_places" out/places.json
+          tar czf data.tgz -C out .
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey keys/field-twin-export-v1.pub -in k.bin -out k.enc
+          rm -rf out data.tgz k.bin body.json
+          ls -la data.enc k.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: field-twin-export-locked
+          path: |
+            data.enc
+            k.enc
+          retention-days: 1
