@@ -1,0 +1,38 @@
+name: Field Twin November pull
+on:
+  push:
+    branches: [ft-nov-pull]
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pull and lock
+        env:
+          TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -e
+          q() {
+            jq -n --arg s "$1" '{query: $s}' > body.json
+            curl -s -X POST https://api.supabase.com/v1/projects/zasyjjoypkpvyqdueums/database/query \
+              -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data-binary @body.json > "$2"
+          }
+          mkdir out
+          q "select e.user_id, e.id, e.twin_id, e.ts, e.lat, e.lon, e.address_label, e.category, e.form_type, e.place_type, e.questions, e.answers, e.context, e.loc_src from public.entries e where e.ts >= '2026-10-01' order by e.ts" out/entries.json
+          q "select w.* from public.field_twin_work_visits w order by w.arrived_at" out/work_visits.json
+          q "select t.* from public.field_twin_tickets t order by t.opened_at" out/tickets.json
+          q "select * from public.field_twin_places" out/places.json
+          q "select r.* from public.receipts r" out/receipts.json
+          q "select table_name from information_schema.tables where table_schema='public' order by 1" out/tables.json
+          tar czf data.tgz -C out .
+          openssl rand -out k.bin 32
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in data.tgz -out data.enc -pass file:k.bin
+          openssl pkeyutl -encrypt -pubin -inkey keys/ft-nov-pull.pub -in k.bin -out k.enc
+          rm -rf out data.tgz k.bin body.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ft-nov-pull
+          path: |
+            data.enc
+            k.enc
+          retention-days: 1
