@@ -1,6 +1,8 @@
 Field Twin changelog
 
-2026-12-06, v2026.12.06. The Field Twin Companion reads the truck through the OBD port over CAN bus: speed, engine speed, coolant, fuel and odometer where the car offers them, and it counts miles from the car's own speed. The phone app shows the car readings under the FT Companion switch and adds up car miles for each day. The CAN board is on GPIO19 and GPIO20 with power from GPIO18, and the accelerometer moved to GPIO23 and RXD with power from TXD. Speed and road roughness readings use the car's speed and the phone's position when the board has no GPS.
+2026-12-06, v2026.12.06. The Field Twin Companion reads the truck through the OBD port over CAN bus: speed, engine speed, coolant, fuel and odometer where the car offers them, and it counts miles from the car's own speed. The phone app shows the car readings under the FT Companion switch and adds up car miles for each day. The CAN board is on GPIO19 and GPIO20 with power from GPIO18, and the accelerometer moved to GPIO23 and RXD with power from TXD. Speed and road roughness readings use the car's speed and the phone's position when the board has no GPS. The Companion firmware is now at build 15.
+
+2026-12-05, v2026.12.05. The Field Twin Companion firmware moved to build 14. The app now sends standard security headers.
 
 2026-12-04, v2026.12.04. The Field Twin Companion round screen keeps its middle clear for the map: small compass letters on the rim, a small speed readout and a signal icon in the corners, and no status words. It turns dark after sunset and light after sunrise from the clock and your position, the way a car dashboard does. The phone now sends its compass and clock to the companion.
 
