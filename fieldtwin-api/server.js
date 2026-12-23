@@ -30,10 +30,13 @@ if (process.env.REDIS_URL) {
     redis = new Redis(process.env.REDIS_URL, {
       maxRetriesPerRequest: 1,
       enableOfflineQueue: false,
-      retryStrategy: times => (times > 5 ? null : Math.min(times * 500, 3000))
+      // keep reconnecting forever: when Railway restarts Redis, the server picks it back up on its own
+      retryStrategy: times => Math.min(times * 500, 10000)
     });
     redis.on('error', err => console.error('redis error', err.message));
     redis.on('connect', () => console.log('redis connected'));
+    redis.on('end', () => console.error('redis connection ended'));
+    redis.on('reconnecting', ms => console.log('redis reconnecting in ' + ms + ' ms'));
   } catch (e) {
     console.error('redis init failed, continuing without cache', e.message);
     redis = null;

@@ -1,0 +1,39 @@
+name: Field Twin server watch
+
+# Checks the Field Twin server every fifteen minutes. When it stops answering or loses Redis, it opens an issue,
+# which GitHub sends to Blue as a notification, and it comments each time it sees the server go down or come back,
+# so the issue doubles as a log of when the outages happen. The issue closes itself once the server is healthy again.
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          state=down
+          for i in 1 2 3; do
+            body=$(curl -s -m 20 https://fieldtwin-api-production.up.railway.app/health || true)
+            if echo "$body" | grep -q '"redis":"ready"'; then state=up; break; fi
+            sleep 30
+          done
+          redis=$(echo "$body" | sed -n 's/.*"redis":"\([a-z]*\)".*/\1/p')
+          when=$(TZ=America/Los_Angeles date '+%a %b %d %I:%M %p Pacific')
+          title="Field Twin server is down"
+          open=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number')
+          if [ "$state" = down ]; then
+            note="Down at $when. Redis: ${redis:-no answer from the server}."
+            if [ -z "$open" ]; then gh issue create -R "$REPO" --title "$title" --body "$note"; else gh issue comment "$open" -R "$REPO" --body "$note"; fi
+          elif [ -n "$open" ]; then
+            gh issue comment "$open" -R "$REPO" --body "Back up at $when."
+            gh issue close "$open" -R "$REPO"
+          fi
