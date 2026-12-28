@@ -12,6 +12,7 @@ on:
     paths:
       - "index.html"
       - "field-twin-fonts-v1/**"
+      - "field-boss/**"
       - "src-tauri/**"
       - ".github/workflows/build-apps.yml"
 
@@ -61,6 +62,7 @@ jobs:
           mkdir -p dist
           cp index.html dist/
           cp -r field-twin-fonts-v1 dist/
+          cp -r field-boss dist/
           node src-tauri/scripts/set-version.cjs "${{ steps.v.outputs.version }}"
       - name: Build Android app
         run: |

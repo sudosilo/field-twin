@@ -927,6 +927,7 @@
   <button class="secondary" id="spendBtn">Spend</button>
   <button class="secondary" id="mileageBtn">Mileage</button>
   <button class="secondary" id="dailyMilesBtn">Daily miles</button>
+  <button class="secondary" id="fieldBossBtn">Field Boss</button>
   <h3>Traffic cameras</h3>
   <button class="secondary" id="camerasBtn">Cameras</button>
   <h3>Other apps</h3>
@@ -6609,6 +6610,38 @@ document.getElementById('dailyMilesBtn').addEventListener('click', () => {
   const ov = document.getElementById('menuOverlay'); if (ov) ov.click();
   showDailyMiles();
 });
+
+// GREEN PHONE EDIT: Field Boss lives beside this page and shares its login. The day log shows what you told it.
+document.getElementById('fieldBossBtn').addEventListener('click', () => { window.location.href = 'field-boss/index.html'; });
+(function () {
+  const show = showDayLog;
+  showDayLog = function (dk) {
+    show(dk);
+    const box = document.getElementById('dlDate');
+    if (!box || !cloudReady()) return;
+    const day = box.value;
+    sb.from('autonomous_boss_days').select('calls,site_hours,drive_hours,paid_hours,miles,miles_in,hours_in,off').eq('day', day).maybeSingle().then(res => {
+      const d = res.data, now = document.getElementById('dlDate');
+      if (!d || now !== box) return;
+      const said = [];
+      const add = (v, one, many) => { if (v !== null) said.push(Number(v) + ' ' + (Number(v) === 1 ? one : many)); };
+      if (d.off) said.push('day off');
+      else {
+        add(d.calls, 'call', 'calls'); add(d.site_hours, 'hour on calls', 'hours on calls'); add(d.drive_hours, 'hour driving', 'hours driving');
+        add(d.paid_hours, 'hour paid', 'hours paid'); add(d.miles, 'mile', 'miles');
+        if (Number(d.paid_hours) > 0 && d.site_hours !== null) said.push('utilization ' + Math.round(d.site_hours / d.paid_hours * 100) + ' percent');
+        if (d.miles_in) said.push('miles turned in');
+        if (d.hours_in) said.push('hours turned in');
+      }
+      if (!said.length) return;
+      const el = document.createElement('div');
+      el.id = 'dlBoss';
+      el.innerHTML = '<div class="question">What you told Field Boss</div><div class="meta-line">' + escapeHtml(said.join(', ')) + '</div>';
+      const tail = document.getElementById('panel').querySelector('.panel-actions:last-of-type');
+      if (tail && tail.querySelector('#dlPrev') === null) tail.before(el); else document.getElementById('panel').append(el);
+    }, () => {});
+  };
+})();
 </script>
 <script>
 // Road Router: tap GO, say or type where you are going, and Field Twin drives you there.
