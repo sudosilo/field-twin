@@ -7055,6 +7055,7 @@ async function ftpPull() {
     ftPlaces = Object.keys(byId).map(k => byId[k]);
     ftpSaveLocal();
     for (const p of ftPlaces.filter(x => x.dirty)) await ftpPush(p);
+    if (typeof ftStPins === 'function') ftStPins();
   } catch (e) {}
 }
 // Pulls a locker name out of notes: "locker Lasso", "Lasso locker", "named Lasso", or a note that is just the name.
@@ -7317,6 +7318,24 @@ function ftLockerPins() {
     L.marker([p.lat, p.lon], { icon: icon, title: ftpLabel(p) }).on('click', () => showLocker(p)).addTo(ftLockerLayer);
   });
   ftLockerLayer.addTo(map);
+}
+// ORANGE PHONE EDIT: places saved in Special Technology (kind place, source specialtech) as green round pins.
+// Shows only the place name and address. Redrawn after every cloud pull.
+let ftStLayer = null;
+function ftStPins() {
+  if (typeof map === 'undefined' || !map || typeof L === 'undefined') return;
+  if (ftStLayer) { map.removeLayer(ftStLayer); ftStLayer = null; }
+  const list = ftPlaces.filter(p => p.kind === 'place' && p.source === 'specialtech' && isFinite(p.lat) && isFinite(p.lon) && p.lat !== null && p.lon !== null);
+  if (!list.length) return;
+  ftStLayer = L.layerGroup();
+  list.forEach(p => {
+    const icon = L.divIcon({ className: '', iconSize: [22, 22], iconAnchor: [11, 11],
+      html: '<div style="width:18px;height:18px;border-radius:50%;background:#2f855a;border:3px solid #ffffff;box-shadow:0 0 0 2px #1c4532;"></div>' });
+    L.marker([p.lat, p.lon], { icon: icon, title: p.name || 'Special Technology place' })
+      .bindPopup('<div>' + escapeHtml(p.name || 'Place') + '</div>' + (p.address ? '<div style="color:#555">' + escapeHtml(p.address) + '</div>' : ''))
+      .addTo(ftStLayer);
+  });
+  ftStLayer.addTo(map);
 }
 // Asks OpenStreetMap for every parcel locker marked as Amazon within about a hundred miles of Las Vegas, or of you
 // when you are farther away, and adds the ones you do not have yet.
@@ -7689,6 +7708,7 @@ setTimeout(() => { setToggle('fieldChatBtn', fcAlerts); if (fcAlerts) fcStart();
   cloudPull = async function () { const r = await pull.apply(this, arguments); await ftpPull(); ftpSeedLockers(); await ftpDedupe(); await ftphPull(); return r; };
 })();
 setTimeout(ftpSeedLockers, 2500);
+setTimeout(() => { if (typeof ftStPins === 'function') ftStPins(); }, 3000); // ORANGE PHONE EDIT
 
 // Merges duplicate lockers: the same name in any letter case within a mile, or any two lockers within sixty meters.
 // The kept locker takes the name, site details, visit counts and photos of the ones folded into it.
