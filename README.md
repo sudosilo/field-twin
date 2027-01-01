@@ -8,6 +8,6 @@ Live at field-twin-teal.vercel.app.
 
 This app is checked every morning by Control Troll.
 
-Latest change. 2026-12-23, v2026.12.23. The server now keeps reconnecting to its data store after a restart. A new watch job checks the live app and opens an issue when it is down.
+Latest change. 2026-12-31, v2026.12.31. Places from the member portal now show as green pins on the map.
 
 Full history is in CHANGELOG.md.
